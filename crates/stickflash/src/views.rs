@@ -307,7 +307,11 @@ impl StickFlashApp {
                                         .text_size(px(11.5))
                                         .line_height(px(16.0))
                                         .text_color(rgb(TEXT_FAINT))
-                                        .child("IMG, ISO, RAW, BIN"),
+                                        .child(if self.choosing_image {
+                                            "Select a file in the open dialog…"
+                                        } else {
+                                            "IMG, ISO, RAW, BIN"
+                                        }),
                                 ),
                         )
                         .child(

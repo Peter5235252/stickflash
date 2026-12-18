@@ -155,3 +155,10 @@ The GPUI app is a single centered column with a paper-light theme: quiet tabs, o
 button, a native file picker (`rfd`), a plain confirmation dialog, an open progress page with
 live telemetry, and a plain result page. It contains no embedded web view, update checker, or
 analytics SDK.
+
+The file picker uses `rfd::AsyncFileDialog`, spawned onto the GPUI foreground executor and
+returning its result as an `AppEvent::ImagePicked`. A synchronous native dialog must never run
+inside a click listener: its nested Windows message loop would re-enter GPUI while the `App` is
+still mutably borrowed and panic with `RefCell already borrowed`. The async dialog runs off the
+UI thread on Windows/Linux and as a non-blocking sheet on macOS, so UI ticks and redraws keep
+flowing while it is open.

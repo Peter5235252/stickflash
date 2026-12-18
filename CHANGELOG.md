@@ -29,6 +29,12 @@ First public release.
   color, no sidebars, badges, ads, or marketing copy.
 - Minimal privileged helper with a JSON status-file protocol and cooperative cancel flag.
 
+### Fixed
+
+- Opening the native "Choose image" picker no longer panics or freezes the app. The picker now
+  runs asynchronously (`rfd::AsyncFileDialog`) and returns its result through the app event
+  loop, so its modal message loop can no longer re-enter GPUI while the app state is borrowed.
+
 ### Security
 
 - The GPUI app runs unprivileged and never opens raw devices; the helper re-enumerates and

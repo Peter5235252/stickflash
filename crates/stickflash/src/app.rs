@@ -68,6 +68,7 @@ pub(crate) struct ImageSelection {
 
 pub(crate) enum AppEvent {
     Devices(Result<Vec<RemovableDevice>, String>),
+    ImagePicked(Option<PathBuf>),
     ScanProgress {
         scan_id: u64,
         done: u64,
@@ -152,6 +153,7 @@ pub(crate) struct StickFlashApp {
     pub devices_error: Option<String>,
     pub selected_device: Option<String>,
     pub image: Option<ImageSelection>,
+    pub choosing_image: bool,
     pub expected_input: String,
     pub hash_focus: FocusHandle,
     pub confirm_open: bool,
@@ -195,6 +197,7 @@ impl StickFlashApp {
             devices_error: None,
             selected_device: None,
             image: None,
+            choosing_image: false,
             expected_input: String::new(),
             hash_focus: cx.focus_handle(),
             confirm_open: false,
@@ -326,6 +329,16 @@ impl StickFlashApp {
                         true
                     }
                 }
+            }
+            AppEvent::ImagePicked(picked) => {
+                self.choosing_image = false;
+                if self.job.is_none()
+                    && self.outcome.is_none()
+                    && let Some(path) = picked
+                {
+                    self.set_image(path);
+                }
+                true
             }
             AppEvent::ScanProgress {
                 scan_id,
@@ -590,18 +603,34 @@ impl StickFlashApp {
     pub(crate) fn choose_image(
         &mut self,
         _: &gpui::ClickEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let picked = rfd::FileDialog::new()
+        if self.choosing_image {
+            return;
+        }
+        self.choosing_image = true;
+
+        // Never run a native file dialog inside a GPUI click listener: its
+        // nested message loop re-enters GPUI while the App is still borrowed
+        // and panics. `AsyncFileDialog` runs the dialog off the UI thread on
+        // Windows/Linux and as a non-blocking sheet on macOS; the result comes
+        // back through the event channel on a later tick.
+        let dialog = rfd::AsyncFileDialog::new()
             .set_title("Choose a disk image or Windows ISO")
             .add_filter("Disk images and ISOs", &["img", "iso", "raw", "bin", "dd"])
             .add_filter("All files", &["*"])
-            .pick_file();
-        if let Some(path) = picked {
-            self.set_image(path);
-            cx.notify();
-        }
+            .set_parent(window);
+        let tx = self.events_tx.clone();
+        cx.spawn(async move |_this, _cx| {
+            let picked = dialog
+                .pick_file()
+                .await
+                .map(|handle| handle.path().to_path_buf());
+            let _ = tx.send(AppEvent::ImagePicked(picked));
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn clear_image(
