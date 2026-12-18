@@ -1,0 +1,16 @@
+[package]
+name = "stickflash-helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal privileged helper for StickFlash"
+
+[[bin]]
+name = "stickflash-helper"
+path = "src/main.rs"
+
+[dependencies]
+stickflash-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

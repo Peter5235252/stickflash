@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=StickFlash
+Comment=Offline, bit-perfect USB image writer and drive restore tool
+Exec=stickflash
+Icon=drive-removable-media-usb
+Terminal=false
+Categories=Utility;System;
+StartupNotify=true
