@@ -1,0 +1,469 @@
+/// Hashing, checksum sidecars and expected digest parsing.
+namespace stickflash.core
+
+/// A human-readable parse failure returned by sidecar/digest helpers.
+@derive(std.Eq, std.Show)
+pub struct TextError {
+    pub message: str
+}
+
+pub fn text_error(message: str) -> TextError {
+    TextError { message: message.clone() }
+}
+
+/// Hash algorithms understood by StickFlash.
+@derive(std.Eq, Copy)
+pub enum HashAlgorithm {
+    Blake3
+    Sha256
+}
+
+pub fn HashAlgorithm.label(a: HashAlgorithm) -> str {
+    match a {
+        .Blake3 => "BLAKE3"
+        .Sha256 => "SHA-256"
+    }
+}
+
+pub fn HashAlgorithm.scheme(a: HashAlgorithm) -> str {
+    match a {
+        .Blake3 => "blake3"
+        .Sha256 => "sha256"
+    }
+}
+
+pub fn HashAlgorithm.from_scheme(scheme: str) -> Option<HashAlgorithm> {
+    let s: str = std.text.ascii_lower_str(scheme.trim())
+    if s == "blake3" || s == "b3" {
+        .Some(.Blake3)
+    } else if s == "sha256" || s == "sha-256" || s == "sha2-256" {
+        .Some(.Sha256)
+    } else {
+        .None
+    }
+}
+
+/// A 32-byte digest that an image is expected to match before flashing.
+@derive(std.Eq)
+pub struct ExpectedDigest {
+    pub algorithm: HashAlgorithm
+    pub bytes: [u8; 32]
+}
+
+pub fn ExpectedDigest.hex(d: ExpectedDigest) -> str {
+    hex_encode(d.bytes)
+}
+
+pub fn ExpectedDigest.short_hex(d: ExpectedDigest) -> str {
+    let hex: str = d.hex()
+    let out: str = ""
+    out.push(hex[0..10])
+    out.push("…")
+    out.push(hex[hex.len() - 6..])
+    out
+}
+
+/// One parsed sidecar checksum file.
+@derive(std.Eq)
+pub struct LoadedSidecar {
+    pub path: str
+    pub expected: ExpectedDigest
+}
+
+/// Digests of a complete image file.
+@derive(std.Eq)
+pub struct FileDigests {
+    pub size_bytes: u64
+    pub blake3: [u8; 32]
+    pub sha256: [u8; 32]
+}
+
+pub fn FileDigests.digest(d: FileDigests, algorithm: HashAlgorithm) -> [u8; 32] {
+    match algorithm {
+        .Blake3 => d.blake3
+        .Sha256 => d.sha256
+    }
+}
+
+pub fn FileDigests.blake3_hex(d: FileDigests) -> str {
+    hex_encode(d.blake3)
+}
+
+pub fn FileDigests.sha256_hex(d: FileDigests) -> str {
+    hex_encode(d.sha256)
+}
+
+pub fn FileDigests.matches(d: FileDigests, expected: ExpectedDigest) -> bool {
+    d.digest(expected.algorithm) == expected.bytes
+}
+
+priv fn split_once_opt(s: str, sep: str) -> Option<std.text.Pair> {
+    try {
+        .Some(s.split_once(sep)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+priv fn rsplit_once_opt(s: str, sep: str) -> Option<std.text.Pair> {
+    try {
+        .Some(s.rsplit_once(sep)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+priv fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.rfind(needle)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+fn decode_hex_32(text: str) -> Option<[u8; 32]> {
+    let bytes: [u8] = text
+    if bytes.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        let hi: u8 = match std.enc.hex_nibble(bytes[i * 2]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let lo: u8 = match std.enc.hex_nibble(bytes[i * 2 + 1]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        out[i] = (hi << 4u8) | lo
+    }
+    .Some(out)
+}
+
+/// Parses user-entered text such as `blake3:<64 hex>`, `sha256:<64 hex>`, or
+/// a bare 64-character hex digest (which defaults to BLAKE3).
+pub fn parse_manual_expected(input: str) -> std.Result<ExpectedDigest, TextError> {
+    let trimmed: str = input.trim()
+    if trimmed.is_empty() {
+        return .Err(text_error("Enter a 64-character hex digest (optionally prefixed with blake3: or sha256:)."))
+    }
+    let algorithm: HashAlgorithm = .Blake3
+    let digest_text: str = trimmed.clone()
+    if split_once_opt(trimmed, ":") is .Some(pair) {
+        match HashAlgorithm.from_scheme(pair.before) {
+            .Some(a) => {
+                algorithm = a
+                digest_text = pair.after.trim()
+            }
+            .None => return .Err(text_error("Unknown hash algorithm '${pair.before}'. Use blake3: or sha256:."))
+        }
+    }
+    if digest_text.len() != 64 {
+        return .Err(text_error("${algorithm.label()} digest must be exactly 64 hex characters (got ${digest_text.len()})."))
+    }
+    match decode_hex_32(digest_text) {
+        .Some(bytes) => .Ok(ExpectedDigest { algorithm, bytes })
+        .None => .Err(text_error("${algorithm.label()} digest contains characters that are not hex."))
+    }
+}
+
+fn parse_digest_token(token: str, hint: Option<HashAlgorithm>) -> std.Result<ExpectedDigest, TextError> {
+    let algorithm: HashAlgorithm = .Blake3
+    let hex: str = token.clone()
+    if split_once_opt(token, ":") is .Some(pair) {
+        match HashAlgorithm.from_scheme(pair.before) {
+            .Some(a) => {
+                algorithm = a
+                hex = pair.after.clone()
+            }
+            .None => return .Err(text_error("unknown hash algorithm '${pair.before}'"))
+        }
+    } else {
+        match hint {
+            .Some(a) => algorithm = a
+            .None => return .Err(text_error("no algorithm specified"))
+        }
+    }
+    match decode_hex_32(hex) {
+        .Some(bytes) => .Ok(ExpectedDigest { algorithm, bytes })
+        .None => .Err(text_error("'${token}' is not a 64-character hex digest"))
+    }
+}
+
+struct ParsedEntry {
+    expected: ExpectedDigest
+    filename: Option<str>
+}
+
+fn base_name(name: str) -> str {
+    let cut: u64 = 0
+    let found: bool = false
+    if rfind_opt(name, "/") is .Some(i) {
+        cut = i + 1
+        found = true
+    }
+    if rfind_opt(name, "\\") is .Some(i) {
+        if !found || i + 1 > cut {
+            cut = i + 1
+            found = true
+        }
+    }
+    if found { name[cut..].clone() } else { name.clone() }
+}
+
+fn parse_checksum_line(raw: str, hint: HashAlgorithm) -> std.Result<Option<ParsedEntry>, TextError> {
+    let parts: Vec<str> = raw.split("#")
+    let line: str = parts[0].trim()
+    if line.is_empty() {
+        return .Ok(.None)
+    }
+
+    // BSD style: "BLAKE3 (name.iso) = <hex>" or "SHA256 (name.iso) = <hex>".
+    if rsplit_once_opt(line, "=") is .Some(pair) {
+        let right_words: Vec<str> = pair.after.trim().split_whitespace()
+        let token: str = if right_words.len() > 0 { right_words[0].clone() } else { "" }
+        let left_words: Vec<str> = pair.before.trim().split_whitespace()
+        let algorithm: HashAlgorithm = hint
+        if left_words.len() > 0 {
+            match HashAlgorithm.from_scheme(left_words[0]) {
+                .Some(a) => algorithm = a
+                .None => algorithm = hint
+            }
+        }
+        let filename: Option<str> = .None
+        if split_once_opt(pair.before, "(") is .Some(op) {
+            if rsplit_once_opt(op.after, ")") is .Some(cl) {
+                let name: str = cl.before.trim()
+                if !name.is_empty() {
+                    filename = .Some(name)
+                }
+            }
+        }
+        match parse_digest_token(token, .Some(algorithm)) {
+            .Ok(expected) => return .Ok(.Some(ParsedEntry { expected, filename }))
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    // GNU coreutils style: "<hex>  name.iso" or "<hex> *name.iso".
+    let words: Vec<str> = line.split_whitespace()
+    if words.len() == 0 {
+        return .Err(text_error("missing digest"))
+    }
+    let token: str = words[0]
+    let expected: ExpectedDigest = match parse_digest_token(token, .Some(hint)) {
+        .Ok(e) => e
+        .Err(message) => return .Err(message)
+    }
+    let filename: Option<str> = .None
+    if words.len() > 1 {
+        let name: str = words[1].clone()
+        if name.starts_with("*") {
+            name = try { name.strip_prefix("*")? } catch { std.NotFound {} => name.clone() }
+        }
+        if !name.is_empty() {
+            filename = .Some(name)
+        }
+    }
+    .Ok(.Some(ParsedEntry { expected, filename }))
+}
+
+/// Parses a `.blake3` or `.sha256` sidecar. If the file lists several images,
+/// the entry matching `image_name` is selected.
+pub fn parse_sidecar_text(text: str, hint: HashAlgorithm, image_name: Option<str>) -> std.Result<ExpectedDigest, TextError> {
+    let entries: Vec<ParsedEntry> = []
+    let lines: Vec<str> = text.lines()
+    for index in 0..lines.len() {
+        match parse_checksum_line(lines[index], hint) {
+            .Ok(.Some(entry)) => entries.push(entry)
+            .Ok(.None) => {}
+            .Err(e) => return .Err(text_error("line ${index + 1}: ${e.message}"))
+        }
+    }
+    if entries.len() == 0 {
+        return .Err(text_error("no checksum entries found"))
+    }
+    if image_name is .Some(name) {
+        let wanted: str = std.text.ascii_lower_str(name)
+        for i in 0..entries.len() {
+            if entries[i].filename is .Some(fname) {
+                let base: str = std.text.ascii_lower_str(base_name(fname))
+                if base == wanted {
+                    return .Ok(entries[i].expected.clone())
+                }
+            }
+        }
+    }
+    if entries.len() == 1 {
+        return .Ok(entries[0].expected.clone())
+    }
+    .Err(text_error("the checksum file lists ${entries.len()} images and none matches this image's filename"))
+}
+
+fn sidecar_path(image_path: str, suffix: str) -> str {
+    let out: str = image_path.clone()
+    out.push(suffix)
+    out
+}
+
+/// Loads `<image>.blake3` and `<image>.sha256` if they exist next to the image.
+pub fn load_sidecars(image_path: str) -> std.Result<Vec<LoadedSidecar>, TextError> needs { std.sys.Fs } {
+    let file_name: str = base_name(image_path)
+    let loaded: Vec<LoadedSidecar> = []
+    let suffixes: [str; 2] = [".blake3", ".sha256"]
+    let hints: [HashAlgorithm; 2] = [.Blake3, .Sha256]
+    let labels: [str; 2] = ["BLAKE3", "SHA-256"]
+    for i in 0..2 {
+        let path: str = sidecar_path(image_path, suffixes[i])
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            continue
+        }
+        let text: str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return .Err(text_error("Could not read ${labels[i]} sidecar ${path}: I/O error")),
+            std.Malformed { .. } => return .Err(text_error("Could not read ${labels[i]} sidecar ${path}: malformed UTF-8")),
+        }
+        match parse_sidecar_text(text, hints[i], .Some(file_name.clone())) {
+            .Ok(expected) => loaded.push(LoadedSidecar { path, expected })
+            .Err(e) => return .Err(text_error("Invalid ${labels[i]} sidecar ${path}: ${e.message}"))
+        }
+    }
+    .Ok(loaded)
+}
+
+/// Streams a file once through BLAKE3 and SHA-256, reporting progress.
+pub fn hash_file(
+    path: str,
+    progress: |u64, u64| -> (),
+    cancelled: || -> bool,
+) -> std.Result<FileDigests, FlashError> needs { std.sys.Fs } {
+    let fd_result: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        e => .Err(e)
+    }
+    let fd: std.os.Fd = match fd_result {
+        .Ok(v) => v
+        .Err(e) => return .Err(FlashError.io("opening the image for hashing", e))
+    }
+    let size_result: std.Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.size(fd)?)
+    } catch {
+        e => .Err(e)
+    }
+    let total: u64 = match size_result {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            return .Err(FlashError.io("reading image metadata", e))
+        }
+    }
+    let failed: Option<FlashError> = .None
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let blake = std.hash.Blake3.new()
+    let sha = std.crypto.Sha256.new()
+    let done: u64 = 0
+    progress(0, total)
+    loop {
+        if cancelled() {
+            failed = .Some(.Cancelled)
+            break
+        }
+        if done >= total {
+            break
+        }
+        buffer.clear()
+        let read_result: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_some(fd, mut buffer)?)
+        } catch {
+            e => .Err(e)
+        }
+        let read: u64 = match read_result {
+            .Ok(n) => n
+            .Err(e) => {
+                failed = .Some(FlashError.io("hashing the image", e))
+                break
+            }
+        }
+        if read == 0 {
+            break
+        }
+        blake.update(buffer.view_of())
+        sha.update(buffer.view_of())
+        done += read
+        progress(done, total)
+    }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    if failed is .Some(err) {
+        return .Err(err)
+    }
+    if done != total {
+        return .Err(.Platform { detail: "The image file changed size while it was being read." })
+    }
+    let b3: [u8; 32] = blake.finish()
+    let s2: [u8; 32] = sha.finish()
+    .Ok(FileDigests { size_bytes: total, blake3: b3, sha256: s2 })
+}
+
+/// SHA-256 of a byte slice. Used by tests and callers that already hold data.
+pub fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+pub fn blake3_bytes(data: [u8]) -> [u8; 32] {
+    std.hash.blake3(data)
+}
+
+test "parses manual digest forms" {
+    let hex: str = std.text.repeat("ab", 32)
+    let bare: ExpectedDigest = parse_manual_expected(hex)?
+    assert bare.algorithm is .Blake3
+    assert bare.hex() == hex
+
+    let sha: ExpectedDigest = parse_manual_expected("  SHA256: ${std.text.upper(hex)}  ")?
+    assert sha.algorithm is .Sha256
+    assert sha.hex() == hex
+
+    let b3: ExpectedDigest = parse_manual_expected("blake3:${hex}")?
+    assert b3.algorithm is .Blake3
+
+    assert !parse_manual_expected("").is_ok()
+    assert !parse_manual_expected("xyz").is_ok()
+    assert !parse_manual_expected(std.text.repeat("zz", 32)).is_ok()
+    assert !parse_manual_expected("md5:${hex}").is_ok()
+    assert !parse_manual_expected(std.text.repeat("ab", 31)).is_ok()
+}
+
+test "parses gnu and bsd sidecar lines" {
+    let hex: str = std.text.repeat("0123456789abcdef", 4)
+    let gnu: str = "${hex}  my-image.iso\n"
+    let expected: ExpectedDigest = parse_sidecar_text(gnu, .Blake3, .Some("my-image.iso"))?
+    assert expected.algorithm is .Blake3
+    assert expected.hex() == hex
+
+    let star: str = "${hex} *other.iso\n"
+    let expected2: ExpectedDigest = parse_sidecar_text(star, .Sha256, .Some("other.iso"))?
+    assert expected2.algorithm is .Sha256
+
+    let bsd: str = "SHA256 (my-image.iso) = ${hex}\n"
+    let expected3: ExpectedDigest = parse_sidecar_text(bsd, .Sha256, .Some("my-image.iso"))?
+    assert expected3.algorithm is .Sha256
+    assert expected3.hex() == hex
+
+    let multi: str = "${hex}  first.iso\n${std.text.repeat("11", 32)}  second.iso\n"
+    let expected4: ExpectedDigest = parse_sidecar_text(multi, .Blake3, .Some("second.iso"))?
+    assert expected4.hex() == std.text.repeat("11", 32)
+    assert !parse_sidecar_text(multi, .Blake3, .Some("missing.iso")).is_ok()
+    assert !parse_sidecar_text("not a checksum", .Blake3, .None).is_ok()
+}
+
+test "hashes data and matches digests" {
+    let data: Vec<u8> = std.bytes.of_str("stickflash bit-perfect test payload")
+    let b3: [u8; 32] = blake3_bytes(data.view_of())
+    let s2: [u8; 32] = sha256_bytes(data.view_of())
+    let d: FileDigests = FileDigests { size_bytes: data.len(), blake3: b3, sha256: s2 }
+    assert d.matches(ExpectedDigest { algorithm: .Blake3, bytes: b3 })
+    assert d.matches(ExpectedDigest { algorithm: .Sha256, bytes: s2 })
+    assert d.blake3_hex().len() == 64
+}

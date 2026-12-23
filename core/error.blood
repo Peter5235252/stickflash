@@ -1,0 +1,154 @@
+/// Every failure mode StickFlash can report.
+namespace stickflash.core
+
+pub enum FlashError {
+    Io { context: str, detail: str }
+    AccessDenied { context: str }
+    EmptyImage
+    InvalidImage { detail: str }
+    ImageTooLarge { image_bytes: u64, device_bytes: u64 }
+    DeviceNotFound
+    IneligibleDevice
+    SourceOnTarget
+    UnmountFailed { detail: str }
+    VerificationMismatch { offset: u64 }
+    SourceChanged
+    Cancelled
+    DeviceTooSmall { bytes: u64 }
+    NotWindowsIso { detail: str }
+    MissingWimSplitter { image_bytes: u64 }
+    IsoTooLarge { required: u64, capacity: u64 }
+    WimSplitFailed { detail: str }
+    Iso { detail: str }
+    WindowsIso { detail: str }
+    UnsupportedPlatform
+    Platform { detail: str }
+}
+
+impl std.Show for FlashError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Io { context, detail } => {
+                s.push("I/O error while ")
+                s.push(context)
+                s.push(": ")
+                s.push(detail)
+            }
+            .AccessDenied { context } => {
+                s.push("Access was denied while ")
+                s.push(context)
+                s.push(". Administrator or root privileges are required to write a raw USB drive.")
+            }
+            .EmptyImage => s.push("The selected image is empty."),
+            .InvalidImage { detail } => {
+                s.push("The selected image is not a regular file: ")
+                s.push(detail)
+            }
+            .ImageTooLarge { image_bytes, device_bytes } => {
+                s.push("The image (")
+                std.text.push_u64(mut s, image_bytes)
+                s.push(" bytes) does not fit on the selected drive (")
+                std.text.push_u64(mut s, device_bytes)
+                s.push(" bytes).")
+            }
+            .DeviceNotFound => s.push("The selected drive is no longer connected. Refresh the drive list and try again."),
+            .IneligibleDevice => s.push("The selected drive did not pass StickFlash's strict removable-USB check. Only removable USB drives can be written."),
+            .SourceOnTarget => s.push("The image file is stored on the drive being flashed. Move it to another drive first."),
+            .UnmountFailed { detail } => {
+                s.push("Could not prepare the drive: ")
+                s.push(detail)
+            }
+            .VerificationMismatch { offset } => {
+                s.push("Read-back verification failed at byte offset ")
+                std.text.push_u64(mut s, offset)
+                s.push(": the data on the drive does not match the image. The drive is NOT safe to use.")
+            }
+            .SourceChanged => s.push("The source image changed while it was being flashed. The drive is incomplete; use a stable image and flash again."),
+            .Cancelled => s.push("Flashing was cancelled. The drive is incomplete."),
+            .DeviceTooSmall { bytes } => {
+                s.push("This drive is too small to restore (capacity ")
+                std.text.push_u64(mut s, bytes)
+                s.push(" bytes). At least 64 MiB is required for a clean FAT32 filesystem.")
+            }
+            .NotWindowsIso { detail } => {
+                s.push("This ISO is not a supported Windows installer image: ")
+                s.push(detail)
+            }
+            .MissingWimSplitter { image_bytes } => {
+                s.push("This Windows ISO contains an install.wim larger than 4 GiB (")
+                std.text.push_u64(mut s, image_bytes)
+                s.push(" bytes). Install wimlib (wimlib-imagex) or use an ISO whose install image is already under 4 GiB.")
+            }
+            .IsoTooLarge { required, capacity } => {
+                s.push("The Windows installation files need ")
+                std.text.push_u64(mut s, required)
+                s.push(" bytes but the selected drive only has ")
+                std.text.push_u64(mut s, capacity)
+                s.push(" bytes.")
+            }
+            .WimSplitFailed { detail } => {
+                s.push("Splitting install.wim failed: ")
+                s.push(detail)
+            }
+            .Iso { detail } => {
+                s.push("Could not read the ISO image: ")
+                s.push(detail)
+            }
+            .WindowsIso { detail } => {
+                s.push("The Windows installer ISO could not be written: ")
+                s.push(detail)
+            }
+            .UnsupportedPlatform => s.push("StickFlash does not support this operating system."),
+            .Platform { detail } => s.push(detail),
+        }
+    }
+}
+
+/// Maps a host I/O error to an access-denied error when it is a permission failure.
+pub fn FlashError.io(context: str, source: std.sys.IoError) -> FlashError {
+    if source.kind is std.sys.IoKind.Denied {
+        .AccessDenied { context: context.clone() }
+    } else {
+        .Io { context: context.clone(), detail: std.text.show(source) }
+    }
+}
+
+pub fn FlashError.code(e: FlashError) -> str {
+    match e {
+        .Io { .. } => "io_error"
+        .AccessDenied { .. } => "permission_denied"
+        .EmptyImage => "empty_image"
+        .InvalidImage { .. } => "invalid_image"
+        .ImageTooLarge { .. } => "image_too_large"
+        .DeviceNotFound => "device_missing"
+        .IneligibleDevice => "ineligible_device"
+        .SourceOnTarget => "source_on_target"
+        .UnmountFailed { .. } => "unmount_failed"
+        .VerificationMismatch { .. } => "verification_mismatch"
+        .SourceChanged => "source_changed"
+        .Cancelled => "cancelled"
+        .DeviceTooSmall { .. } => "device_too_small"
+        .NotWindowsIso { .. } => "not_windows_iso"
+        .MissingWimSplitter { .. } => "missing_wim_splitter"
+        .IsoTooLarge { .. } => "iso_too_large"
+        .WimSplitFailed { .. } => "wim_split_failed"
+        .Iso { .. } => "iso_error"
+        .WindowsIso { .. } => "windows_iso_error"
+        .UnsupportedPlatform => "unsupported_platform"
+        .Platform { .. } => "platform_error"
+    }
+}
+
+pub fn FlashError.verification_offset(e: FlashError) -> Option<u64> {
+    match e {
+        .VerificationMismatch { offset } => .Some(offset)
+        _ => .None,
+    }
+}
+
+test "error codes are stable" {
+    assert FlashError.EmptyImage.code() == "empty_image"
+    assert FlashError.VerificationMismatch { offset: 5 }.code() == "verification_mismatch"
+    assert FlashError.VerificationMismatch { offset: 5 }.verification_offset() is .Some(5)
+    assert FlashError.Cancelled.verification_offset() is .None
+}

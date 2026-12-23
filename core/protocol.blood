@@ -1,0 +1,130 @@
+/// Helper-to-UI status protocol and small formatting helpers.
+namespace stickflash.core
+
+/// Coarse job state written by the privileged helper and rendered by the UI.
+@derive(std.Json, std.Eq, Copy)
+pub enum JobState {
+    @std.Json(rename: "starting") Starting
+    @std.Json(rename: "preparing") Preparing
+    @std.Json(rename: "writing") Writing
+    @std.Json(rename: "verifying") Verifying
+    @std.Json(rename: "success") Success
+    @std.Json(rename: "failed") Failed
+    @std.Json(rename: "cancelled") Cancelled
+}
+
+pub fn JobState.is_terminal(s: JobState) -> bool {
+    s is .Success || s is .Failed || s is .Cancelled
+}
+
+/// A complete snapshot of the helper's current state.
+@derive(std.Json)
+pub struct JobStatus {
+    pub state: JobState
+    pub done_bytes: u64
+    pub total_bytes: u64
+    pub elapsed_ms: u64
+    pub message: Option<str> = .None
+    pub error_code: Option<str> = .None
+    pub error_offset: Option<u64> = .None
+    pub source_blake3: Option<str> = .None
+    pub verified_blake3: Option<str> = .None
+    pub bytes_per_second: u64 = 0
+    pub eta_ms: u64 = 0
+    pub updated_at_ms: u64
+}
+
+pub fn JobStatus.starting(total_bytes: u64) -> JobStatus needs { std.sys.Clock } {
+    JobStatus {
+        state: .Starting
+        done_bytes: 0
+        total_bytes
+        elapsed_ms: 0
+        message: .None
+        error_code: .None
+        error_offset: .None
+        source_blake3: .None
+        verified_blake3: .None
+        bytes_per_second: 0
+        eta_ms: 0
+        updated_at_ms: now_unix_ms()
+    }
+}
+
+pub fn JobStatus.failed(error: FlashError, elapsed_ms: u64, total_bytes: u64) -> JobStatus needs { std.sys.Clock } {
+    let cancelled: bool = error is .Cancelled
+    JobStatus {
+        state: if cancelled { .Cancelled } else { .Failed }
+        done_bytes: 0
+        total_bytes
+        elapsed_ms
+        message: .Some(std.text.show(error))
+        error_code: .Some(error.code())
+        error_offset: error.verification_offset()
+        source_blake3: .None
+        verified_blake3: .None
+        bytes_per_second: 0
+        eta_ms: 0
+        updated_at_ms: now_unix_ms()
+    }
+}
+
+/// Formats a transfer rate using decimal units.
+pub fn format_speed(bytes_per_second: u64) -> str {
+    if bytes_per_second == 0 {
+        return "—"
+    }
+    if bytes_per_second >= 1_000_000_000 {
+        "${std.text.fmt_f64_fixed(bytes_per_second.to_f64() / 1_000_000_000.0, 2)} GB/s"
+    } else if bytes_per_second >= 1_000_000 {
+        "${std.text.fmt_f64_fixed(bytes_per_second.to_f64() / 1_000_000.0, 1)} MB/s"
+    } else if bytes_per_second >= 1_000 {
+        "${std.text.fmt_f64_fixed(bytes_per_second.to_f64() / 1_000.0, 0)} KB/s"
+    } else {
+        "${bytes_per_second} B/s"
+    }
+}
+
+pub fn now_unix_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        ns.to_u64() / 1_000_000
+    }
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+test "formats measured transfer rates" {
+    assert format_speed(0) == "—"
+    assert format_speed(512) == "512 B/s"
+    assert format_speed(12_600) == "13 KB/s"
+    assert format_speed(42_100_000) == "42.1 MB/s"
+    assert format_speed(1_250_000_000) == "1.25 GB/s"
+}
+
+test "serializes live telemetry fields and defaults them for old status files" {
+    provide { std.sys.Clock.Fixed } {
+        let status = JobStatus.starting(1000)
+        status.state = .Writing
+        status.done_bytes = 250
+        status.bytes_per_second = 42_000_000
+        status.eta_ms = 18
+        let json: str = std.json.encode<JobStatus>(status)
+        let parsed: JobStatus = std.json.decode<JobStatus>(json)?
+        assert parsed.bytes_per_second == 42_000_000
+        assert parsed.eta_ms == 18
+
+        let legacy = "{\"state\":\"starting\",\"done_bytes\":0,\"total_bytes\":0,\"elapsed_ms\":0,\"message\":null,\"error_code\":null,\"error_offset\":null,\"source_blake3\":null,\"verified_blake3\":null,\"updated_at_ms\":0}"
+        let parsed2: JobStatus = std.json.decode<JobStatus>(legacy)?
+        assert parsed2.bytes_per_second == 0
+        assert parsed2.eta_ms == 0
+    }
+}
+
+test "hex encodes bytes" {
+    assert hex_encode([0x0a, 0xff, 0x00]) == "0aff00"
+}

@@ -1,0 +1,252 @@
+/// One-click "Un-brick / Restore Drive" implementation.
+namespace stickflash.core
+
+pub const RESTORE_LABEL: str = "STICKFLASH"
+
+@derive(std.Eq)
+pub struct RestoreResult {
+    pub metadata_bytes_written: u64
+    pub elapsed_ms: u64
+    pub capacity_bytes: u64
+    pub cluster_bytes: u64
+    pub partition_bytes: u64
+}
+
+/// Writes a byte slice in chunks of at most 4 MiB, reporting progress and
+/// honoring cancellation between chunks.
+pub fn write_region(
+    mut raw: RawDisk,
+    offset: u64,
+    bytes: [u8],
+    counter: |u64| -> (),
+    cancelled: || -> bool,
+) -> std.Result<(), FlashError> needs { std.sys.Fs, OsSys, std.os.Libc, std.Unsafe } {
+    let written: u64 = 0
+    while written < bytes.len {
+        if cancelled() {
+            return .Err(.Cancelled)
+        }
+        let len: u64 = std.num.min(bytes.len - written, CHUNK_SIZE)
+        raw.write_all_at(offset + written, bytes[written..written + len])?
+        written += len
+        counter(len)
+    }
+    .Ok(())
+}
+
+/// Reads back a byte region with 4 KiB-aligned unbuffered reads and compares
+/// it byte-for-byte with `expected`.
+pub fn verify_region(
+    mut raw: RawDisk,
+    offset: u64,
+    expected: [u8],
+    counter: |u64| -> (),
+    cancelled: || -> bool,
+) -> std.Result<(), FlashError> needs { std.sys.Fs, OsSys, std.os.Libc, std.Unsafe } {
+    let consumed: u64 = 0
+    while consumed < expected.len {
+        if cancelled() {
+            return .Err(.Cancelled)
+        }
+        let position: u64 = offset + consumed
+        let aligned_start: u64 = (position / ALIGN) * ALIGN
+        let delta: u64 = position - aligned_start
+        let max_take: u64 = CHUNK_SIZE - delta
+        let take: u64 = std.num.min(expected.len - consumed, max_take)
+        let read_len: u64 = ((delta + take + ALIGN - 1) / ALIGN) * ALIGN
+        let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(read_len)
+        raw.read_exact_at(aligned_start, mut buffer, read_len)?
+        let view: [u8] = buffer.view_of()
+        let mismatch: Option<u64> = .None
+        for i in 0..take {
+            if view[delta + i] != expected[consumed + i] {
+                mismatch = .Some(i)
+                break
+            }
+        }
+        if mismatch is .Some(index) {
+            return .Err(.VerificationMismatch { offset: position + index })
+        }
+        consumed += take
+        counter(take)
+    }
+    .Ok(())
+}
+
+pub struct EmptyFat32Metadata {
+    pub layout: Fat32Layout
+    pub first_mib: Vec<u8>
+    pub tail: Vec<u8>
+    pub reserved: Vec<u8>
+    pub fat: Vec<u8>
+    pub root: Vec<u8>
+}
+
+pub fn build_empty_fat32_metadata(capacity_bytes: u64, label: str) -> std.Result<EmptyFat32Metadata, FlashError> {
+    let layout: Fat32Layout = Fat32Layout.new(capacity_bytes, label)?
+    let first_mib: Vec<u8> = std.Vec.filled(MIB, 0u8)
+    let mbr: Vec<u8> = layout.build_mbr()
+    for i in 0..512 { first_mib[i] = mbr[i] }
+    let tail: Vec<u8> = std.Vec.filled(layout.tail_bytes(), 0u8)
+    let reserved: Vec<u8> = layout.build_reserved(1, 3)
+
+    let fat: Vec<u8> = std.Vec.filled(layout.fat_bytes(), 0u8)
+    let prefix: Vec<u8> = layout.build_fat_prefix([])
+    for i in 0..512 { fat[i] = prefix[i] }
+    put_u32(mut fat, 8, 0x0FFF_FFFF)
+
+    let root: Vec<u8> = std.Vec.filled(layout.cluster_bytes(), 0u8)
+    let label_entry: [u8; 32] = encode_volume_label(layout.label)
+    for i in 0..32 { root[i] = label_entry[i] }
+
+    .Ok(EmptyFat32Metadata { layout, first_mib, tail, reserved, fat, root })
+}
+
+/// Writes and verifies a clean, empty MBR/FAT32 filesystem on `raw`.
+pub fn write_clean_fat32(
+    mut raw: RawDisk,
+    capacity_bytes: u64,
+    label: str,
+    progress: |FlashProgress| -> (),
+    cancelled: || -> bool,
+) -> std.Result<RestoreResult, FlashError> needs { std.sys.Fs, std.sys.Clock, OsSys, std.os.Libc, std.Unsafe } {
+    let timer = std.time.Timer.start()
+    let meta: EmptyFat32Metadata = build_empty_fat32_metadata(capacity_bytes, label)?
+    let layout: Fat32Layout = meta.layout
+    let total_work: u64 = meta.first_mib.len() + meta.tail.len() + meta.reserved.len() + 2 * meta.fat.len() + meta.root.len()
+
+    let done_write: u64 = 0
+    write_region(mut raw, 0, meta.first_mib.view_of(), { delta => { done_write += delta; progress(FlashProgress { phase: .Writing, done_bytes: done_write, total_bytes: total_work }) } }, cancelled)?
+    write_region(mut raw, layout.tail_offset(), meta.tail.view_of(), { delta => { done_write += delta; progress(FlashProgress { phase: .Writing, done_bytes: done_write, total_bytes: total_work }) } }, cancelled)?
+    write_region(mut raw, layout.partition_offset(), meta.reserved.view_of(), { delta => { done_write += delta; progress(FlashProgress { phase: .Writing, done_bytes: done_write, total_bytes: total_work }) } }, cancelled)?
+    write_region(mut raw, layout.fat1_offset(), meta.fat.view_of(), { delta => { done_write += delta; progress(FlashProgress { phase: .Writing, done_bytes: done_write, total_bytes: total_work }) } }, cancelled)?
+    write_region(mut raw, layout.fat2_offset(), meta.fat.view_of(), { delta => { done_write += delta; progress(FlashProgress { phase: .Writing, done_bytes: done_write, total_bytes: total_work }) } }, cancelled)?
+    write_region(mut raw, layout.cluster_offset(2), meta.root.view_of(), { delta => { done_write += delta; progress(FlashProgress { phase: .Writing, done_bytes: done_write, total_bytes: total_work }) } }, cancelled)?
+
+    raw.sync()?
+    if cancelled() {
+        return .Err(.Cancelled)
+    }
+    raw.begin_verify()?
+
+    let done_verify: u64 = 0
+    verify_region(mut raw, 0, meta.first_mib.view_of(), { delta => { done_verify += delta; progress(FlashProgress { phase: .Verifying, done_bytes: done_verify, total_bytes: total_work }) } }, cancelled)?
+    verify_region(mut raw, layout.tail_offset(), meta.tail.view_of(), { delta => { done_verify += delta; progress(FlashProgress { phase: .Verifying, done_bytes: done_verify, total_bytes: total_work }) } }, cancelled)?
+    verify_region(mut raw, layout.partition_offset(), meta.reserved.view_of(), { delta => { done_verify += delta; progress(FlashProgress { phase: .Verifying, done_bytes: done_verify, total_bytes: total_work }) } }, cancelled)?
+    verify_region(mut raw, layout.fat1_offset(), meta.fat.view_of(), { delta => { done_verify += delta; progress(FlashProgress { phase: .Verifying, done_bytes: done_verify, total_bytes: total_work }) } }, cancelled)?
+    verify_region(mut raw, layout.fat2_offset(), meta.fat.view_of(), { delta => { done_verify += delta; progress(FlashProgress { phase: .Verifying, done_bytes: done_verify, total_bytes: total_work }) } }, cancelled)?
+    verify_region(mut raw, layout.cluster_offset(2), meta.root.view_of(), { delta => { done_verify += delta; progress(FlashProgress { phase: .Verifying, done_bytes: done_verify, total_bytes: total_work }) } }, cancelled)?
+
+    .Ok(RestoreResult {
+        metadata_bytes_written: total_work
+        elapsed_ms: timer.elapsed_ms()
+        capacity_bytes
+        cluster_bytes: layout.cluster_bytes()
+        partition_bytes: layout.partition_sectors * 512
+    })
+}
+
+priv fn make_target_file(path: str, capacity: u64) -> std.Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let fd_result: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, .ReadWriteCreateTrunc)?)
+    } catch {
+        e => .Err(e)
+    }
+    match fd_result {
+        .Err(e) => .Err(e)
+        .Ok(fd) => {
+            let trunc: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.truncate(fd, capacity)?) } catch { e => .Err(e) }
+            let close: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.close(move fd)?) } catch { e => .Err(e) }
+            match trunc {
+                .Err(e) => .Err(e)
+                .Ok(()) => close
+            }
+        }
+    }
+}
+
+priv fn read_target_at(path: str, offset: u64, len: u64) -> std.Result<Vec<u8>, std.sys.IoError> needs { std.sys.Fs } {
+    let fd_result: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        e => .Err(e)
+    }
+    match fd_result {
+        .Err(e) => .Err(e)
+        .Ok(fd) => {
+            let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            let read_result: std.Result<u64, std.sys.IoError> = try { .Ok(std.sys.Fs.read_at(fd, offset, len, mut buffer)?) } catch { e => .Err(e) }
+            let close_result: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.close(move fd)?) } catch { e => .Err(e) }
+            match read_result {
+                .Err(e) => .Err(e)
+                .Ok(_) => match close_result {
+                    .Err(e) => .Err(e)
+                    .Ok(()) => .Ok(std.bytes.Bytes.into_vec(move buffer))
+                }
+            }
+        }
+    }
+}
+
+test "restores clean mbr and fat32 metadata" {
+    provide { std.sys.Host, OsSys, std.os.Libc, std.Unsafe } {
+        let td = std.r#test.TempDir.with_prefix("sf_restore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.path(td)
+        let target: str = "${path}/target.bin"
+        make_target_file(target, 128 * MIB)?
+
+        let raw: RawDisk = FileRawDisk.open(target)?
+        let events: Vec<FlashProgress> = []
+        let outcome: std.Result<RestoreResult, FlashError> = write_clean_fat32(mut raw, 128 * MIB, RESTORE_LABEL, { p => events.push(p) }, { => false })
+        RawDisk.close(move raw)
+        let res: RestoreResult = outcome?
+        assert res.capacity_bytes == 128 * MIB
+        assert res.metadata_bytes_written > 0
+
+        let head: Vec<u8> = read_target_at(target, 0, 2048)?
+        assert head.len() == 2048
+        assert head[510] == 0x55 && head[511] == 0xAA
+        assert head[446] == 0x80 && head[450] == 0x0C
+        let layout: Fat32Layout = Fat32Layout.new(128 * MIB, RESTORE_LABEL)?
+        let part: Vec<u8> = read_target_at(target, layout.partition_offset(), 512)?
+        assert part[0] == 0xEB && part[1] == 0x58 && part[2] == 0x90
+        assert part[510] == 0x55 && part[511] == 0xAA
+    }
+}
+
+test "restore reports readback corruption" {
+    provide { std.sys.Host, OsSys, std.os.Libc, std.Unsafe } {
+        let td = std.r#test.TempDir.with_prefix("sf_restore_bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.path(td)
+        let target: str = "${path}/target.bin"
+        make_target_file(target, 128 * MIB)?
+        let layout: Fat32Layout = Fat32Layout.new(128 * MIB, RESTORE_LABEL)?
+        let raw: RawDisk = FileRawDisk.open(target)?
+        raw.set_corruption(layout.partition_offset() + 510)
+        let outcome = write_clean_fat32(mut raw, 128 * MIB, RESTORE_LABEL, { _ => () }, { => false })
+        RawDisk.close(move raw)
+        match outcome {
+            .Ok(_) => assert false
+            .Err(e) => assert e is .VerificationMismatch
+        }
+    }
+}
+
+test "restore honours cancellation" {
+    provide { std.sys.Host, OsSys, std.os.Libc, std.Unsafe } {
+        let td = std.r#test.TempDir.with_prefix("sf_restore_cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.path(td)
+        let target: str = "${path}/target.bin"
+        make_target_file(target, 128 * MIB)?
+        let raw: RawDisk = FileRawDisk.open(target)?
+        let outcome = write_clean_fat32(mut raw, 128 * MIB, RESTORE_LABEL, { _ => () }, { => true })
+        RawDisk.close(move raw)
+        match outcome {
+            .Ok(_) => assert false
+            .Err(e) => assert e is .Cancelled
+        }
+    }
+}

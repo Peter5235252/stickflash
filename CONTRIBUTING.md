@@ -4,8 +4,8 @@ Thanks for helping make a small, careful USB tool.
 
 ## Ground rules for destructive-I/O changes
 
-Pull requests that touch `stickflash-core/src/device/*`, `restore.rs`, `fat32.rs`, or
-`windows_iso.rs` must:
+Pull requests that touch `core/device_linux.blood`, `core/restore.blood`, `core/fat32.blood`, or
+`core/flash.blood` must:
 
 1. Keep the strict removable-only policy. Never add a flag or API that accepts a raw device path,
    drive letter, or disk number from the UI.
@@ -23,47 +23,42 @@ but they are not a substitute for a real USB drive test.
 
 Prerequisites:
 
-- Rust 1.92 or newer (latest stable recommended; GPUI tracks recent Rust)
-- Windows: Visual Studio Build Tools with the C++ workload and a Windows SDK
-- macOS: Xcode command line tools
-- Linux: a working GUI stack for GPUI plus `pkexec` (polkit) for elevation
+- [Blood](https://github.com/anomalyco/blood) 0.0.19 and Clang 16+
+- Linux x86-64 (glibc 2.27+, x86-64-v3) for the current backend
+- Native window: Vulkan, Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig and `wgpu-native` v29
 
 Build everything, including the helper next to the UI binary:
 
 ```sh
-cargo build --release --workspace
+export PATH="$HOME/.blood/bin:$PATH"
+BLOOD_CC="$PWD/tools/clang-wrap" blood check
+BLOOD_CC="$PWD/tools/clang-wrap" blood test
+mkdir -p bin
+BLOOD_CC="$PWD/tools/clang-wrap" blood build stickflash.helper.main -o bin/stickflash-helper
+BLOOD_CC="$PWD/tools/clang-wrap" blood build stickflash.app.main -o bin/stickflash
 ```
 
 Run the UI (the helper must exist next to the executable):
 
 ```sh
-cargo run --release -p stickflash
-```
-
-Run tests and checks:
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+./bin/stickflash
 ```
 
 Run the helper without a GUI:
 
 ```sh
-stickflash-helper --list
-stickflash-helper --version
+./bin/stickflash-helper --list
+./bin/stickflash-helper --version
 ```
 
 ## Pull request checklist
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
+- [ ] `blood check`
+- [ ] `blood test`
 - [ ] Safety-relevant changes have tests for both success and failure/corruption paths
 - [ ] No new network, telemetry, or bundled third-party executable
 - [ ] UI changes keep the minimal, no-fluff single-column design
-- [ ] Commits have clear messages and a DCO-style `Signed-off-by` line is welcome (not required)
+- [ ] Commits have clear messages
 
 ## License
 

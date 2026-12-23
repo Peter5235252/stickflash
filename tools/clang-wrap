@@ -1,0 +1,7 @@
+#!/bin/sh
+args=""
+for a in "$@"; do
+  if [ "$a" = "-fno-gnu-inline-asm" ]; then continue; fi
+  args="$args '$a'"
+done
+eval exec clang -fgnu-inline-asm $args

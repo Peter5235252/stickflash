@@ -1,0 +1,72 @@
+/// Shared data model and small formatting helpers.
+namespace stickflash.core
+
+/// A removable USB drive that passed the strict safety checks.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RemovableDevice {
+    pub id: str
+    pub name: str
+    pub size_bytes: u64
+    pub bus: str
+    pub mounts: Vec<str>
+    pub fingerprint: str
+}
+
+pub fn RemovableDevice.mount_summary(d: RemovableDevice) -> str {
+    if d.mounts.len() == 0 {
+        "Not mounted"
+    } else {
+        std.text.join(d.mounts, " · ")
+    }
+}
+
+/// Formats a byte count using decimal storage units (as drive vendors do).
+pub fn format_bytes(bytes: u64) -> str {
+    let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    if bytes < 1000 {
+        return "${bytes} B"
+    }
+    let value: f64 = bytes.to_f64()
+    let unit: u64 = 0
+    while value >= 1000.0 && unit < 4 {
+        value = value / 1000.0
+        unit += 1
+    }
+    let out: str = ""
+    if value >= 100.0 {
+        out.push(std.text.fmt_f64_fixed(value, 0))
+    } else if value >= 10.0 {
+        out.push(std.text.fmt_f64_fixed(value, 1))
+    } else {
+        out.push(std.text.fmt_f64_fixed(value, 2))
+    }
+    out.push(" ${units[unit]}")
+    out
+}
+
+/// Formats a duration in milliseconds for the UI.
+pub fn format_duration_ms(ms: u64) -> str {
+    let seconds: u64 = ms / 1000
+    if seconds < 60 {
+        let tenths: u64 = (ms % 1000) / 100
+        "${seconds}.${tenths}s"
+    } else {
+        let rem: u64 = seconds % 60
+        let pad: str = if rem < 10 { "0" } else { "" }
+        "${seconds / 60}m ${pad}${rem}s"
+    }
+}
+
+test "formats storage sizes" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(999) == "999 B"
+    assert format_bytes(1000) == "1.00 KB"
+    assert format_bytes(16_000_000_000) == "16.0 GB"
+    assert format_bytes(512_000_000_000) == "512 GB"
+}
+
+test "formats durations" {
+    assert format_duration_ms(0) == "0.0s"
+    assert format_duration_ms(12_345) == "12.3s"
+    assert format_duration_ms(65_000) == "1m 05s"
+}

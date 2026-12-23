@@ -4,6 +4,19 @@ All notable changes to StickFlash are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Ported from Rust/GPUI to Blood.** Replaced the Cargo workspace with a pure-Blood
+  workspace (`stickflash.core`, `stickflash.helper`, `stickflash.app`) using Blood's
+  native `pkg/ui` toolkit. The Linux backend implements raw flashing, drive restore, strict
+  removable-USB policy, helper CLI/status protocol, and the native UI. Windows ISO mode is
+  refused in preflight until Phase 5; macOS/Windows backends are deferred.
+- **Redesigned the Blood UI** with a centered single-column layout, header with logo and
+  Flash/Restore tabs, card sections, telemetry blocks, and a confirmation dialog matching
+  the quiet light-paper palette.
+
 ## [0.1.0] - 2026-12-18
 
 First public release.

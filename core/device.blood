@@ -1,0 +1,211 @@
+/// Public device policy: strict removable-USB enumeration and raw image operations.
+namespace stickflash.core
+
+/// Windows ISO summary (Phase 5 placeholder type).
+@derive(std.Json, std.Eq)
+pub struct WindowsIsoInfo {
+    pub install_kind: str
+    pub install_image_bytes: u64
+    pub needs_wim_split: bool
+    pub content_bytes: u64
+    pub file_count: u64
+    pub directory_count: u64
+    pub other_oversized_file: Option<str> = .None
+}
+
+pub struct WindowsIsoResult {
+    pub content_bytes: u64
+    pub metadata_bytes: u64
+    pub source_blake3: [u8; 32]
+    pub verified_blake3: [u8; 32]
+    pub elapsed_ms: u64
+    pub info: WindowsIsoInfo
+}
+
+/// True when the current process can open raw disk devices for writing.
+pub fn is_process_elevated() -> bool needs { OsSys } {
+    linux_is_process_elevated()
+}
+
+/// Lists every removable USB drive currently connected, sorted by name then id.
+pub fn list_removable_devices() -> std.Result<Vec<RemovableDevice>, FlashError> needs { std.sys.Fs } {
+    let pairs: Vec<(RemovableDevice, LinuxPlatformDevice)> = linux_enumerate()?
+    let devices: Vec<RemovableDevice> = []
+    for pair in move pairs {
+        devices.push(pair.0)
+    }
+    devices.sort_by { a, b =>
+        let an: str = std.text.ascii_lower_str(a.name)
+        let bn: str = std.text.ascii_lower_str(b.name)
+        match an.cmp(bn) {
+            .Equal => a.id.cmp(b.id)
+            o => o
+        }
+    }
+    .Ok(devices)
+}
+
+pub fn source_is_on_device(canonical_source: str, device: RemovableDevice) -> bool {
+    let source: str = canonical_source
+    for i in 0..device.mounts.len() {
+        let mount: str = trim_trailing_slashes(device.mounts[i])
+        if mount.is_empty() {
+            return true
+        }
+        if source == mount || source.starts_with("${mount}/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let out: str = path.clone()
+    while out.ends_with("/") {
+        out = try { out.strip_suffix("/")? } catch { std.NotFound { .. } => break }
+    }
+    out
+}
+
+/// True when `image_path` resolves to a file on one of `device`'s mounted volumes.
+pub fn image_path_is_on_device(image_path: str, device: RemovableDevice) -> bool needs { std.sys.Fs } {
+    let canonical_result: std.Result<str, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.resolve(image_path)?)
+    } catch {
+        e => .Err(e)
+    }
+    match canonical_result {
+        .Ok(canonical) => source_is_on_device(canonical, device)
+        .Err(_) => false
+    }
+}
+
+priv fn find_device(device_id: str) -> std.Result<(RemovableDevice, LinuxPlatformDevice), FlashError> needs { std.sys.Fs } {
+    let devices: Vec<(RemovableDevice, LinuxPlatformDevice)> = linux_enumerate()?
+    for pair in move devices {
+        if pair.0.id == device_id {
+            return .Ok(pair)
+        }
+    }
+    .Err(.DeviceNotFound)
+}
+
+/// Re-resolves `device_id` from scratch, re-validates the image, prepares the
+/// device, writes byte-for-byte, and proves the result by uncached read-back.
+pub fn flash_device(
+    device_id: str,
+    image_path: str,
+    progress: |FlashProgress| -> (),
+    cancelled: || -> bool,
+) -> std.Result<FlashResult, FlashError> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, OsSys, std.Unsafe, std.mem.Arena } {
+    let found: (RemovableDevice, LinuxPlatformDevice) = find_device(device_id)?
+    let device: RemovableDevice = found.0
+    let platform: LinuxPlatformDevice = found.1
+
+    let canonical_result: std.Result<str, std.sys.IoError> = try { .Ok(std.sys.Fs.resolve(image_path)?) } catch { e => .Err(e) }
+    let canonical: str = match canonical_result {
+        .Ok(c) => c
+        .Err(e) => return .Err(FlashError.io("locating the image file", e))
+    }
+    let stat_result: std.Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(canonical)?) } catch { e => .Err(e) }
+    let st: std.sys.Stat = match stat_result {
+        .Ok(s) => s
+        .Err(e) => return .Err(FlashError.io("reading image metadata", e))
+    }
+    let is_file: bool = st.kind is std.sys.FileKind.File
+    validate_image_for_device(st.len, device.size_bytes, is_file)?
+
+    if source_is_on_device(canonical, device) {
+        return .Err(.SourceOnTarget)
+    }
+    if cancelled() {
+        return .Err(.Cancelled)
+    }
+
+    let src_result: std.Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Fs.open(canonical, .Read)?) } catch { e => .Err(e) }
+    let source_fd: std.os.Fd = match src_result {
+        .Ok(f) => f
+        .Err(e) => return .Err(FlashError.io("opening the image", e))
+    }
+
+    let raw_result: std.Result<RawDisk, FlashError> = linux_open_for_write(platform)
+    let raw: RawDisk = match raw_result {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = try { std.sys.Fs.close(move source_fd)? } catch { std.sys.IoError { .. } => () }
+            return .Err(e)
+        }
+    }
+
+    let outcome: std.Result<FlashResult, FlashError> = write_and_verify(source_fd, st.len, mut raw, progress, cancelled)
+    let _ = try { std.sys.Fs.close(move source_fd)? } catch { std.sys.IoError { .. } => () }
+    raw.close()
+    outcome
+}
+
+/// One-click "Un-brick / Restore Drive".
+pub fn restore_device(
+    device_id: str,
+    progress: |FlashProgress| -> (),
+    cancelled: || -> bool,
+) -> std.Result<RestoreResult, FlashError> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, OsSys, std.Unsafe, std.mem.Arena } {
+    let found: (RemovableDevice, LinuxPlatformDevice) = find_device(device_id)?
+    let device: RemovableDevice = found.0
+    let platform: LinuxPlatformDevice = found.1
+    if cancelled() {
+        return .Err(.Cancelled)
+    }
+    let raw_result: std.Result<RawDisk, FlashError> = linux_open_for_write(platform)
+    let raw: RawDisk = match raw_result {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let outcome: std.Result<RestoreResult, FlashError> = write_clean_fat32(mut raw, device.size_bytes, RESTORE_LABEL, progress, cancelled)
+    raw.close()
+    outcome
+}
+
+/// Windows ISO mode is Phase 5 work; report an explicit preflight refusal for now.
+pub fn write_windows_iso(
+    device_id: str,
+    iso_path: str,
+    progress: |FlashProgress| -> (),
+    cancelled: || -> bool,
+) -> std.Result<WindowsIsoResult, FlashError> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, OsSys, std.Unsafe } {
+    .Err(.WindowsIso { detail: "Windows ISO mode is not implemented in the Blood port yet: ${device_id} ${iso_path}" })
+}
+
+/// Windows ISO probe (Phase 5 placeholder): current behavior is a raw image.
+pub fn probe_windows_iso(path: str) -> std.Result<Option<WindowsIsoInfo>, TextError> needs { std.sys.Fs } {
+    let _ = path
+    .Ok(.None)
+}
+
+pub fn find_wim_splitter() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    .None
+}
+
+test "detects source on unix mount" {
+    let device: RemovableDevice = RemovableDevice {
+        id: "test"
+        name: "Test USB"
+        size_bytes: 1_000_000
+        bus: "USB"
+        mounts: ["/media/user/USB"]
+        fingerprint: "TEST"
+    }
+    assert source_is_on_device("/media/user/USB/os.img", device)
+    assert source_is_on_device("/media/user/USB", device)
+    assert !source_is_on_device("/media/user/USB2/os.img", device)
+    assert !source_is_on_device("/home/user/os.img", device)
+}
+
+test "an arbitrary device id never opens a disk" {
+    provide { std.sys.Host, OsSys, std.os.Libc, std.Unsafe, std.mem.Arena } {
+        let outcome: std.Result<FlashResult, FlashError> = flash_device("/dev/sda", "does-not-matter.img", { _ => () }, { => false })
+        match outcome {
+            .Ok(_) => assert false
+            .Err(e) => assert e is .DeviceNotFound
+        }
+    }
+}

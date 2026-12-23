@@ -1,0 +1,389 @@
+/// Shared write + verify engine and raw target abstraction.
+namespace stickflash.core
+
+/// I/O chunk size for writing, hashing, and verification.
+pub const CHUNK_SIZE: u64 = 4 * 1024 * 1024
+
+@derive(std.Eq, Copy)
+pub enum FlashPhase {
+    Preparing
+    Writing
+    Verifying
+}
+
+pub fn FlashPhase.label(p: FlashPhase) -> str {
+    match p {
+        .Preparing => "Preparing installation files"
+        .Writing => "Writing image"
+        .Verifying => "Verifying every byte"
+    }
+}
+
+@derive(std.Eq, Copy)
+pub struct FlashProgress {
+    pub phase: FlashPhase
+    pub done_bytes: u64
+    pub total_bytes: u64
+}
+
+pub fn FlashProgress.fraction(p: FlashProgress) -> f32 {
+    if p.total_bytes == 0 {
+        0.0
+    } else {
+        let value: f64 = std.num.clamp(p.done_bytes.to_f64() / p.total_bytes.to_f64(), 0.0, 1.0)
+        value.to_f32()
+    }
+}
+
+pub struct FlashResult {
+    pub bytes_written: u64
+    pub source_blake3: [u8; 32]
+    pub verified_blake3: [u8; 32]
+    pub elapsed_ms: u64
+}
+
+pub const KIND_FILE: u8 = 0
+pub const KIND_CORRUPTING: u8 = 1
+pub const KIND_LINUX: u8 = 2
+
+/// A raw byte-addressable target with a separate, uncached verification path.
+/// File-backed targets back tests; the Linux variant wraps an open block device.
+pub struct RawDisk {
+    pub kind: u8
+    pub fd_raw: i32
+    pub corrupt_at: u64
+    pub disk_path: str
+    pub write_fd: i32
+    pub read_fd: i32
+}
+
+/// A regular-file target used by the test-suite.
+pub fn FileRawDisk.open(path: str) -> std.Result<RawDisk, FlashError> needs { std.sys.Fs } {
+    let result: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, .ReadWriteCreate)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Ok(fd) => .Ok(RawDisk {
+            kind: KIND_FILE
+            fd_raw: std.os.into_raw(move fd)
+            corrupt_at: 0
+            disk_path: ""
+            write_fd: -1
+            read_fd: -1
+        })
+        .Err(e) => .Err(FlashError.io("opening the raw target file", e))
+    }
+}
+
+pub fn RawDisk.set_corruption(mut d: RawDisk, corrupt_at: u64) {
+    d.kind = KIND_CORRUPTING
+    d.corrupt_at = corrupt_at
+}
+
+pub fn RawDisk.close(move d: RawDisk) needs { OsSys } {
+    if d.kind == KIND_LINUX {
+        if d.write_fd >= 0 { let _ = OsSys.close_fd(d.write_fd) }
+        if d.read_fd >= 0 { let _ = OsSys.close_fd(d.read_fd) }
+    } else if d.fd_raw >= 0 {
+        let _ = OsSys.close_fd(d.fd_raw)
+    }
+}
+
+pub fn RawDisk.write_all_at(mut d: RawDisk, offset: u64, data: [u8]) -> std.Result<(), FlashError> needs { std.sys.Fs, OsSys } {
+    if d.kind == KIND_LINUX {
+        let fd: i32 = d.write_fd
+        if fd < 0 {
+            return .Err(.Platform { detail: "the raw write handle is already closed" })
+        }
+        let done: u64 = 0
+        while done < data.len {
+            let result: std.Result<i64, std.os.Errno> = try {
+                .Ok(OsSys.pwrite_buf(fd, data[done..], (offset + done).to_i64())?)
+            } catch {
+                e => .Err(e)
+            }
+            match result {
+                .Ok(n) => {
+                    if n <= 0 {
+                        return .Err(.Platform { detail: "the USB drive accepted zero bytes at offset ${offset + done}" })
+                    }
+                    done += n.to_u64()
+                }
+                .Err(std.os.Errno { code }) => return .Err(errno_flash("writing byte offset ${offset + done}", code))
+            }
+        }
+        return .Ok(())
+    }
+    let tmp: std.os.Fd = std.os.from_raw(d.fd_raw)
+    let result: std.Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.write_at(tmp, offset, data)?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.os.into_raw(move tmp)
+    match result {
+        .Ok(n) => if n == data.len() { .Ok(()) } else { .Err(.Platform { detail: "short write to raw target" }) }
+        .Err(e) => .Err(FlashError.io("writing raw target", e))
+    }
+}
+
+pub fn RawDisk.sync(mut d: RawDisk) -> std.Result<(), FlashError> needs { std.sys.Fs, OsSys } {
+    if d.kind == KIND_LINUX {
+        let fd: i32 = if d.write_fd >= 0 { d.write_fd } else { d.read_fd }
+        if fd < 0 {
+            return .Err(.Platform { detail: "the raw device handle is already closed" })
+        }
+        let result: std.Result<i32, std.os.Errno> = try { .Ok(OsSys.fsync_fd(fd)?) } catch { e => .Err(e) }
+        return match result {
+            .Ok(_) => .Ok(())
+            .Err(std.os.Errno { code }) => .Err(errno_flash("flushing writes to the USB drive", code))
+        }
+    }
+    let tmp: std.os.Fd = std.os.from_raw(d.fd_raw)
+    let result: std.Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.sync(tmp, .Stable)?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.os.into_raw(move tmp)
+    match result {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err(FlashError.io("flushing writes to the target", e))
+    }
+}
+
+pub fn RawDisk.begin_verify(mut d: RawDisk) -> std.Result<(), FlashError> needs { std.sys.Fs, OsSys, std.os.Libc } {
+    if d.kind != KIND_LINUX {
+        return d.sync()
+    }
+    if d.write_fd >= 0 {
+        let _ = OsSys.ioctl_flush(d.write_fd, BLKFLSBUF)
+        let _ = OsSys.close_fd(d.write_fd)
+        d.write_fd = -1
+    }
+    let flags_direct: i32 = std.os.O_RDONLY | O_DIRECT
+    let direct: std.Result<i32, std.os.Errno> = open_raw_device(d.disk_path, flags_direct)
+    let read_fd: i32 = match direct {
+        .Ok(fd) => fd
+        .Err(std.os.Errno { code: direct_code }) => {
+            let fallback: std.Result<i32, std.os.Errno> = open_raw_device(d.disk_path, std.os.O_RDONLY)
+            match fallback {
+                .Ok(fd) => {
+                    let _ = OsSys.ioctl_flush(fd, BLKFLSBUF)
+                    fd
+                }
+                .Err(std.os.Errno { code }) => return .Err(errno_flash("re-opening ${d.disk_path} for verification (direct I/O failed: ${direct_code})", code))
+            }
+        }
+    }
+    d.read_fd = read_fd
+    .Ok(())
+}
+
+pub fn RawDisk.read_exact_at(mut d: RawDisk, offset: u64, mut out: std.bytes.Bytes, len: u64) -> std.Result<(), FlashError> needs { std.sys.Fs, OsSys, std.Unsafe } {
+    if len == 0 {
+        return .Ok(())
+    }
+    if d.kind != KIND_LINUX {
+        let tmp: std.os.Fd = std.os.from_raw(d.fd_raw)
+        let got: u64 = 0
+        let failure: Option<FlashError> = .None
+        while got < len {
+            let want: u64 = len - got
+            let result: std.Result<u64, std.sys.IoError> = try { .Ok(std.sys.Fs.read_at(tmp, offset + got, want, mut out)?) } catch { e => .Err(e) }
+            match result {
+                .Ok(0) => {
+                    failure = .Some(.Platform { detail: "unexpected end of target file" })
+                    break
+                }
+                .Ok(n) => got += n
+                .Err(e) => {
+                    failure = .Some(FlashError.io("reading back raw target", e))
+                    break
+                }
+            }
+        }
+        let _ = std.os.into_raw(move tmp)
+        match failure {
+            .Some(err) => return .Err(err)
+            .None => {}
+        }
+        if d.kind == KIND_CORRUPTING && d.corrupt_at >= offset && d.corrupt_at < offset + len {
+            let index: u64 = d.corrupt_at - offset
+            let start: u64 = out.len() - len + index
+            let bytes: [u8] = out.slice_mut(start, start + 1)
+            bytes[0] = bytes[0] ^ 0x40u8
+        }
+        return .Ok(())
+    }
+
+    if (offset / ALIGN) * ALIGN != offset {
+        return .Err(.Platform { detail: "internal error: unaligned verification offset ${offset}" })
+    }
+    let fd: i32 = d.read_fd
+    if fd < 0 {
+        return .Err(.Platform { detail: "verification handle is not open" })
+    }
+    let aligned_len: u64 = ((len + ALIGN - 1) / ALIGN) * ALIGN
+    let buffer: AlignedBuffer = AlignedBuffer.new(aligned_len)
+    defer AlignedBuffer.free(move buffer)
+    let total: u64 = 0
+    while total < aligned_len {
+        let want: u64 = aligned_len - total
+        let ptr: std.ffi.MutPtr<u8> = buffer.ptr.byte_add(total)
+        let result: std.Result<i64, std.os.Errno> = try {
+            .Ok(OsSys.pread_ptr(fd, ptr, want, (offset + total).to_i64())?)
+        } catch {
+            e => .Err(e)
+        }
+        match result {
+            .Ok(0) => return .Err(.Platform { detail: "unexpected end of USB drive at byte offset ${offset + total}" })
+            .Ok(n) => {
+                if n < 0 {
+                    return .Err(.Platform { detail: "internal error: negative read result" })
+                }
+                total += n.to_u64()
+            }
+            .Err(std.os.Errno { code }) => return .Err(errno_flash("reading back byte offset ${offset + total}", code))
+        }
+    }
+    buffer.push_u64_le_words(mut out, len)
+    .Ok(())
+}
+
+pub fn read_source_exact(fd: std.os.Fd, offset: u64, len: u64, mut out: std.bytes.Bytes) -> std.Result<(), FlashError> needs { std.sys.Fs } {
+    let got: u64 = 0
+    while got < len {
+        let want: u64 = len - got
+        let result: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(fd, offset + got, want, mut out)?)
+        } catch {
+            e => .Err(e)
+        }
+        match result {
+            .Ok(0) => return .Err(.Platform { detail: "unexpected end of source image" })
+            .Ok(n) => got += n
+            .Err(e) => return .Err(FlashError.io("reading the image", e))
+        }
+    }
+    .Ok(())
+}
+
+/// Writes an image byte-for-byte and proves it by reading the target back.
+pub fn write_and_verify(
+    source: std.os.Fd,
+    image_len: u64,
+    mut target: RawDisk,
+    progress: |FlashProgress| -> (),
+    cancelled: || -> bool,
+) -> std.Result<FlashResult, FlashError> needs { std.sys.Fs, std.sys.Clock, OsSys, std.os.Libc, std.Unsafe } {
+    if image_len == 0 {
+        return .Err(.EmptyImage)
+    }
+
+    let timer = std.time.Timer.start()
+    let write_buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let verify_buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let write_hasher = std.hash.Blake3.new()
+
+    // Phase 1: sequential write, hashing exactly the bytes handed to the device.
+    let offset: u64 = 0
+    while offset < image_len {
+        if cancelled() {
+            return .Err(.Cancelled)
+        }
+        let len: u64 = std.num.min(image_len - offset, CHUNK_SIZE)
+        write_buffer.clear()
+        read_source_exact(source, offset, len, mut write_buffer)?
+        let bytes: [u8] = write_buffer.view_of()
+        write_hasher.update(bytes)
+        target.write_all_at(offset, bytes)?
+        offset += len
+        progress(FlashProgress { phase: .Writing, done_bytes: offset, total_bytes: image_len })
+    }
+
+    target.sync()?
+
+    if cancelled() {
+        return .Err(.Cancelled)
+    }
+
+    // Phase 2: uncached read-back, compared byte-for-byte against the image.
+    target.begin_verify()?
+    let target_hasher = std.hash.Blake3.new()
+    let source_verify_hasher = std.hash.Blake3.new()
+    offset = 0
+    while offset < image_len {
+        if cancelled() {
+            return .Err(.Cancelled)
+        }
+        let len: u64 = std.num.min(image_len - offset, CHUNK_SIZE)
+        verify_buffer.clear()
+        target.read_exact_at(offset, mut verify_buffer, len)?
+        let on_drive: [u8] = verify_buffer.view_of()
+        target_hasher.update(on_drive)
+        write_buffer.clear()
+        read_source_exact(source, offset, len, mut write_buffer)?
+        let in_image: [u8] = write_buffer.view_of()
+        source_verify_hasher.update(in_image)
+
+        let mismatch: Option<u64> = .None
+        for i in 0..len {
+            if on_drive[i] != in_image[i] {
+                mismatch = .Some(i)
+                break
+            }
+        }
+        if mismatch is .Some(index) {
+            return .Err(.VerificationMismatch { offset: offset + index })
+        }
+
+        offset += len
+        progress(FlashProgress { phase: .Verifying, done_bytes: offset, total_bytes: image_len })
+    }
+
+    let source_blake3: [u8; 32] = write_hasher.finish()
+    let verified_blake3: [u8; 32] = target_hasher.finish()
+    let source_verify_blake3: [u8; 32] = source_verify_hasher.finish()
+
+    if verified_blake3 != source_blake3 || source_verify_blake3 != source_blake3 {
+        return .Err(.SourceChanged)
+    }
+
+    .Ok(FlashResult {
+        bytes_written: image_len
+        source_blake3
+        verified_blake3
+        elapsed_ms: timer.elapsed_ms()
+    })
+}
+
+/// Validates that an image can be flashed to a target of `device_bytes`.
+pub fn validate_image_for_device(image_bytes: u64, device_bytes: u64, is_regular_file: bool) -> std.Result<(), FlashError> {
+    if !is_regular_file {
+        return .Err(.InvalidImage { detail: "not a regular file" })
+    }
+    if image_bytes == 0 {
+        return .Err(.EmptyImage)
+    }
+    if image_bytes > device_bytes {
+        return .Err(.ImageTooLarge { image_bytes, device_bytes })
+    }
+    .Ok(())
+}
+
+test "formats progress fraction" {
+    let p: FlashProgress = FlashProgress { phase: .Writing, done_bytes: 50, total_bytes: 100 }
+    assert p.fraction() == 0.5
+    let z: FlashProgress = FlashProgress { phase: .Writing, done_bytes: 0, total_bytes: 0 }
+    assert z.fraction() == 0.0
+}
+
+test "validates image constraints" {
+    assert validate_image_for_device(0, 100, true) is .Err
+    assert validate_image_for_device(50, 100, false) is .Err
+    assert validate_image_for_device(101, 100, true) is .Err
+    assert validate_image_for_device(100, 100, true) is .Ok
+}
