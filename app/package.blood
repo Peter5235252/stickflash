@@ -1,0 +1,8 @@
+Package {
+    name: "stickflash.app"
+    entry: "stickflash.app.main"
+    deps: [
+        Dep { name: "stickflash.core", allow_ffi: true },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+    ]
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "stickflash.helper"
+    entry: "stickflash.helper.main"
+    deps: [Dep { name: "stickflash.core", allow_ffi: true }]
+    ffi: .Some { value: Ffi {
+        symbols: ["umount2", "geteuid", "aligned_alloc", "free", "close", "pread", "pwrite", "ioctl", "fsync"]
+    } }
+}

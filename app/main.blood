@@ -1,0 +1,1760 @@
+/// StickFlash native UI (Blood port, Linux first).
+namespace stickflash.app
+
+const SCAN_CHUNK: u64 = 1024 * 1024
+const MIN_RESTORE_BYTES: u64 = 64 * 1024 * 1024
+const WINDOWS_ISO_OVERHEAD_ESTIMATE: u64 = 64 * 1024 * 1024
+
+@derive(Copy, Eq)
+enum JobKind {
+    RawFlash
+    WindowsIso
+    Restore
+}
+
+@derive(Copy, Eq)
+enum ExpectedRowState {
+    Unknown
+    Match
+    Mismatch
+    Error
+}
+
+struct ExpectedRow {
+    label: str
+    detail: str
+    state: ExpectedRowState
+}
+
+struct ImageSelection {
+    path: str
+    name: str
+    size_bytes: u64
+    scanning: bool = false
+    scan_done: u64 = 0
+    scan_total: u64 = 0
+    scan_failed: Option<str> = .None
+    digests: Option<stickflash.core.FileDigests> = .None
+    sidecars: Vec<stickflash.core.LoadedSidecar> = []
+    sidecars_error: Option<str> = .None
+    windows_iso: Option<stickflash.core.WindowsIsoInfo> = .None
+    iso_probe_error: Option<str> = .None
+    wim_splitter_available: bool = true
+}
+
+@derive(Copy)
+struct ScanJob {
+    fd_raw: i32
+    total: u64
+    done: u64
+    blake: std.hash.Blake3
+    sha: std.crypto.Sha256
+}
+
+struct ActiveJob {
+    kind: JobKind
+    device: stickflash.core.RemovableDevice
+    display_name: str
+    image_path: str
+    image_size: u64
+    scanned_blake3: Option<str>
+    expected: Vec<ExpectedRow>
+    temp_dir: str
+    status_path: str
+    cancel_path: str
+    started_ms: u64
+    status: Option<stickflash.core.JobStatus> = .None
+    cancel_requested: bool = false
+    polls: u64 = 0
+    status_seen: bool = false
+    speed_samples: Vec<u64> = []
+}
+
+struct FinishedJob {
+    kind: JobKind
+    device: stickflash.core.RemovableDevice
+    display_name: str
+    image_path: str
+    image_size: u64
+    final_status: stickflash.core.JobStatus
+    expected: Vec<ExpectedRow>
+}
+
+struct State {
+    mode: u64 = 0
+    devices: Vec<stickflash.core.RemovableDevice> = []
+    devices_error: Option<str> = .None
+    selected_device: Option<str> = .None
+    image_path: str = ""
+    expected_input: str = ""
+    image: Option<ImageSelection> = .None
+    scan: Option<ScanJob> = .None
+    image_on_device: bool = false
+    picker_open: bool = false
+    confirm_open: bool = false
+    confirm_checked: bool = false
+    job: Option<ActiveJob> = .None
+    outcome: Option<FinishedJob> = .None
+    next_job_id: u64 = 1
+}
+
+enum Msg {
+    SetMode(u64)
+    RefreshDevices
+    SetImagePath { value: str }
+    SetExpected { value: str }
+    TogglePicker
+    LoadImage
+    ClearImage
+    SelectDevice { id: str }
+    ScanTick
+    OpenConfirm
+    CloseConfirm
+    ToggleConfirm
+    ConfirmAction
+    PollJob
+    CancelJob
+    StartOver
+    Retry
+    SameImage
+}
+
+fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    match move msg {
+        .SetMode(m) => {
+            if s.job is .None && s.outcome is .None {
+                s.mode = m
+                s.confirm_open = false
+                s.confirm_checked = false
+            }
+        }
+        .RefreshDevices => {
+            refresh_devices(mut s)
+        }
+        .SetImagePath { value } => {
+            s.image_path = value
+            s.confirm_checked = false
+        }
+        .SetExpected { value } => {
+            s.expected_input = value
+            s.confirm_checked = false
+        }
+        .TogglePicker => {
+            s.picker_open = !s.picker_open
+        }
+        .LoadImage => {
+            load_image(mut s, mut cmds)
+        }
+        .ClearImage => {
+            clear_image(mut s)
+        }
+        .SelectDevice { id } => {
+            if s.job is .None && s.outcome is .None {
+                if s.selected_device is .Some(cur) {
+                    if cur == id {
+                        return move cmds
+                    }
+                }
+                s.selected_device = .Some(id)
+                s.confirm_open = false
+                s.confirm_checked = false
+                recompute_on_device(mut s)
+            }
+        }
+        .ScanTick => {
+            scan_tick(mut s, mut cmds)
+        }
+        .OpenConfirm => {
+            if can_start(s) {
+                s.confirm_open = true
+                s.confirm_checked = false
+            }
+        }
+        .CloseConfirm => {
+            s.confirm_open = false
+            s.confirm_checked = false
+        }
+        .ToggleConfirm => {
+            if s.confirm_open {
+                s.confirm_checked = !s.confirm_checked
+            }
+        }
+        .ConfirmAction => {
+            if s.confirm_open && s.confirm_checked && can_start(s) {
+                confirm_action(mut s, mut cmds)
+            }
+        }
+        .PollJob => {
+            poll_job(mut s, mut cmds)
+        }
+        .CancelJob => {
+            cancel_job(mut s)
+        }
+        .StartOver => {
+            start_over(mut s)
+        }
+        .Retry => {
+            s.outcome = .None
+            s.confirm_open = false
+            s.confirm_checked = false
+            refresh_devices(mut s)
+        }
+        .SameImage => {
+            s.outcome = .None
+            s.mode = 0
+            s.selected_device = .None
+            s.confirm_open = false
+            s.confirm_checked = false
+            refresh_devices(mut s)
+        }
+    }
+    move cmds
+}
+
+fn cancel_job(mut s: State) needs { std.sys.Fs } {
+    let taken: Option<ActiveJob> = std.mem.take(mut s.job)
+    match taken {
+        .Some(job) => {
+            if !job.cancel_requested {
+                let _ = try { std.sys.Fs.write(job.cancel_path, std.bytes.of_str("cancel"))?; true } catch { std.sys.IoError { .. } => false }
+                job.cancel_requested = true
+            }
+            s.job = .Some(job)
+        }
+        .None => {}
+    }
+}
+
+fn refresh_devices(mut s: State) needs { std.sys.Fs } {
+    match stickflash.core.list_removable_devices() {
+        .Ok(devices) => {
+            s.devices = devices
+            s.devices_error = .None
+            match s.selected_device {
+                .Some(selected) => {
+                    let present: bool = false
+                    for i in 0..s.devices.len() {
+                        if s.devices[i].id == selected {
+                            present = true
+                            break
+                        }
+                    }
+                    if !present {
+                        s.selected_device = .None
+                        s.confirm_open = false
+                        s.confirm_checked = false
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Err(error) => {
+            s.devices_error = .Some(std.text.show(error))
+        }
+    }
+    recompute_on_device(mut s)
+}
+
+fn recompute_on_device(mut s: State) needs { std.sys.Fs } {
+    s.image_on_device = false
+    let image_opt = match s.image {
+        .Some(img) => img.path.clone()
+        .None => return
+    }
+    match s.selected_device {
+        .None => return
+        .Some(_) => {}
+    }
+    let dev_opt: Option<stickflash.core.RemovableDevice> = selected_device(s)
+    match dev_opt {
+        .Some(dev) => {
+            s.image_on_device = stickflash.core.image_path_is_on_device(image_opt, dev)
+        }
+        .None => {}
+    }
+}
+
+fn selected_device(s: State) -> Option<stickflash.core.RemovableDevice> {
+    match s.selected_device {
+        .Some(id) => {
+            for i in 0..s.devices.len() {
+                if s.devices[i].id == id {
+                    return .Some(s.devices[i].clone())
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+fn close_raw_fd(fd_raw: i32) needs { std.sys.Fs } {
+    if fd_raw < 0 {
+        return
+    }
+    let f: std.os.Fd = std.os.from_raw(fd_raw)
+    let _ = try { std.sys.Fs.close(move f)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn clear_image(mut s: State) needs { std.sys.Fs } {
+    let taken: Option<ScanJob> = std.mem.take(mut s.scan)
+    if taken is .Some(job) {
+        close_raw_fd(job.fd_raw)
+    }
+    s.image = .None
+    s.expected_input = ""
+    s.picker_open = true
+    s.confirm_open = false
+    s.confirm_checked = false
+    s.image_on_device = false
+}
+
+fn open_image_fd(path: str) -> std.Result<(i32, u64), str> needs { std.sys.Fs } {
+    let stat_res: std.Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(path)?) } catch { e => .Err(e) }
+    let st: std.sys.Stat = match stat_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(std.text.show(e))
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return .Err("The selected path is not a regular file.")
+    }
+    if st.len == 0 {
+        return .Err("The image is empty.")
+    }
+    let open_res: std.Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Fs.open(path, .Read)?) } catch { e => .Err(e) }
+    let fd: std.os.Fd = match open_res {
+        .Ok(f) => f
+        .Err(e) => return .Err(std.text.show(e))
+    }
+    let size_res: std.Result<u64, std.sys.IoError> = try { .Ok(std.sys.Fs.size(fd)?) } catch { e => .Err(e) }
+    match size_res {
+        .Ok(size) => .Ok((std.os.into_raw(move fd), size))
+        .Err(e) => {
+            let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            .Err(std.text.show(e))
+        }
+    }
+}
+
+fn load_image(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let old_scan: Option<ScanJob> = std.mem.take(mut s.scan)
+    if old_scan is .Some(job) {
+        close_raw_fd(job.fd_raw)
+    }
+    s.expected_input = ""
+    s.confirm_open = false
+    s.confirm_checked = false
+    s.picker_open = false
+    s.mode = 0
+
+    let path: str = s.image_path.trim()
+    if path.is_empty() {
+        image_failed(mut s, "", "Choose an image path.")
+        return
+    }
+    let name: str = try { std.path.file_name(path)? } catch { std.NotFound { .. } => path.clone() }
+    let opened: std.Result<(i32, u64), str> = open_image_fd(path)
+    match opened {
+        .Err(message) => {
+            image_failed(mut s, name, message)
+        }
+        .Ok(pair) => {
+            let fd_raw: i32 = pair.0
+            let total: u64 = pair.1
+            s.image = .Some(ImageSelection {
+                path: path.clone()
+                name
+                size_bytes: total
+                scanning: true
+                scan_done: 0
+                scan_total: total
+                scan_failed: .None
+                digests: .None
+                sidecars: []
+                sidecars_error: .None
+                windows_iso: .None
+                iso_probe_error: .None
+                wim_splitter_available: true
+            })
+            s.scan = .Some(ScanJob {
+                fd_raw
+                total
+                done: 0
+                blake: std.hash.Blake3.new()
+                sha: std.crypto.Sha256.new()
+            })
+            recompute_on_device(mut s)
+            cmds.after(std.time.millis(1), .ScanTick)
+        }
+    }
+}
+
+fn image_failed(mut s: State, name: str, message: str) {
+    s.image = .Some(ImageSelection {
+        path: s.image_path.clone()
+        name: name.clone()
+        size_bytes: 0
+        scanning: false
+        scan_failed: .Some(message.clone())
+        digests: .None
+        sidecars: []
+        sidecars_error: .None
+        windows_iso: .None
+        iso_probe_error: .None
+        wim_splitter_available: true
+    })
+    s.image_on_device = false
+}
+
+fn scan_tick(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    let taken: Option<ScanJob> = std.mem.take(mut s.scan)
+    if taken is .None {
+        return
+    }
+    let job_in = match taken {
+        .Some(j) => j
+        .None => return
+    }
+    let job: ScanJob = job_in
+    if job.done >= job.total {
+        finish_scan(mut s, job)
+        return
+    }
+    let want: u64 = std.num.min(job.total - job.done, SCAN_CHUNK)
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    let tmp: std.os.Fd = std.os.from_raw(job.fd_raw)
+    let read_res: std.Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_at(tmp, job.done, want, mut buffer)?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = std.os.into_raw(move tmp)
+    match read_res {
+        .Err(e) => {
+            close_raw_fd(job.fd_raw)
+            scan_failed(mut s, std.text.show(e))
+        }
+        .Ok(0) => {
+            close_raw_fd(job.fd_raw)
+            scan_failed(mut s, "The image file changed size while it was being read.")
+        }
+        .Ok(n) => {
+            job.blake.update(buffer.view_of())
+            job.sha.update(buffer.view_of())
+            job.done += n
+            let img_take: Option<ImageSelection> = std.mem.take(mut s.image)
+            match img_take {
+                .Some(img) => {
+                    img.scan_done = job.done
+                    img.scan_total = job.total
+                    s.image = .Some(img)
+                }
+                .None => {}
+            }
+            if job.done >= job.total {
+                finish_scan(mut s, job)
+            } else {
+                s.scan = .Some(job)
+                cmds.after(std.time.millis(1), .ScanTick)
+            }
+        }
+    }
+}
+
+fn finish_scan(mut s: State, job: ScanJob) needs { std.sys.Fs, std.sys.Env } {
+    let blake_copy: std.hash.Blake3 = job.blake
+    let sha_copy: std.crypto.Sha256 = job.sha
+    let b3: [u8; 32] = blake_copy.finish()
+    let s2: [u8; 32] = sha_copy.finish()
+    close_raw_fd(job.fd_raw)
+    let digests: stickflash.core.FileDigests = stickflash.core.FileDigests {
+        size_bytes: job.total
+        blake3: b3
+        sha256: s2
+    }
+    let image_path: str = match s.image {
+        .Some(img) => img.path.clone()
+        .None => ""
+    }
+    let sidecar_result = stickflash.core.load_sidecars(image_path)
+    let iso_result = stickflash.core.probe_windows_iso(image_path)
+    let splitter_available: bool = stickflash.core.find_wim_splitter() is .Some(_)
+    let img_take: Option<ImageSelection> = std.mem.take(mut s.image)
+    match img_take {
+        .Some(img) => {
+            img.scanning = false
+            img.scan_done = job.total
+            img.scan_total = job.total
+            img.digests = .Some(digests)
+            match sidecar_result {
+                .Ok(sidecars) => {
+                    img.sidecars = sidecars
+                    img.sidecars_error = .None
+                }
+                .Err(e) => {
+                    img.sidecars = []
+                    img.sidecars_error = .Some(e.message.clone())
+                }
+            }
+            match iso_result {
+                .Ok(iso) => {
+                    img.windows_iso = iso
+                    img.iso_probe_error = .None
+                }
+                .Err(e) => {
+                    img.windows_iso = .None
+                    img.iso_probe_error = .Some(e.message.clone())
+                }
+            }
+            img.wim_splitter_available = splitter_available
+            s.image = .Some(img)
+        }
+        .None => {}
+    }
+    recompute_on_device(mut s)
+}
+
+fn scan_failed(mut s: State, message: str) {
+    let img_take: Option<ImageSelection> = std.mem.take(mut s.image)
+    match img_take {
+        .Some(img) => {
+            img.scanning = false
+            img.scan_failed = .Some(message.clone())
+            s.image = .Some(img)
+        }
+        .None => {}
+    }
+}
+
+fn expected_rows(s: State) -> Vec<ExpectedRow> {
+    let rows: Vec<ExpectedRow> = []
+    match s.image {
+        .Some(img) => {
+            match img.sidecars_error {
+                .Some(error) => {
+                    rows.push(ExpectedRow { label: "Checksum sidecar", detail: error.clone(), state: .Error })
+                }
+                .None => {}
+            }
+            for i in 0..img.sidecars.len() {
+                let sc: stickflash.core.LoadedSidecar = img.sidecars[i]
+                let state: ExpectedRowState = match img.digests {
+                    .Some(d) => if d.matches(sc.expected) { .Match } else { .Mismatch }
+                    .None => .Unknown
+                }
+                let fname: str = try { std.path.file_name(sc.path)? } catch { std.NotFound { .. } => sc.path.clone() }
+                rows.push(ExpectedRow {
+                    label: fname
+                    detail: "${sc.expected.algorithm.label()} ${sc.expected.short_hex()}"
+                    state
+                })
+            }
+        }
+        .None => {}
+    }
+    let manual: str = s.expected_input.trim()
+    if !manual.is_empty() {
+        match stickflash.core.parse_manual_expected(manual) {
+            .Ok(expected) => {
+                let state: ExpectedRowState = .Unknown
+                match s.image {
+                    .Some(img) => match img.digests {
+                        .Some(d) => if d.matches(expected) { state = .Match } else { state = .Mismatch }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                rows.push(ExpectedRow {
+                    label: "Manual digest"
+                    detail: "${expected.algorithm.label()} ${expected.short_hex()}"
+                    state
+                })
+            }
+            .Err(e) => {
+                rows.push(ExpectedRow { label: "Manual digest", detail: e.message.clone(), state: .Error })
+            }
+        }
+    }
+    rows
+}
+
+fn has_expected_issues(rows: Vec<ExpectedRow>) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].state is .Mismatch || rows[i].state is .Error {
+            return true
+        }
+    }
+    false
+}
+
+fn blocking_reason(s: State) -> Option<str> {
+    if s.job is .Some(_) {
+        return .Some("Operation in progress.")
+    }
+    if s.mode == 1 {
+        let dev_opt: Option<stickflash.core.RemovableDevice> = selected_device(s)
+        match dev_opt {
+            .None => {
+                match s.devices_error {
+                    .Some(error) => return .Some("Drive scan failed: ${error}")
+                    .None => {}
+                }
+                return .Some("Select a USB drive.")
+            }
+            .Some(dev) => {
+                if dev.size_bytes < MIN_RESTORE_BYTES {
+                    return .Some("Drive is too small (64 MiB minimum).")
+                }
+                return .None
+            }
+        }
+    }
+    match s.image {
+        .None => return .Some("Choose an image or Windows ISO."),
+        .Some(img) => {
+            if img.scanning {
+                return .Some("Reading image…")
+            }
+            match img.scan_failed {
+                .Some(error) => return .Some("Can't use this image: ${error}")
+                .None => {}
+            }
+            if img.digests is .None {
+                return .Some("Reading image…")
+            }
+            match img.iso_probe_error {
+                .Some(error) => return .Some("Can't inspect this ISO reliably: ${error}")
+                .None => {}
+            }
+            if img.size_bytes == 0 {
+                return .Some("Image is empty.")
+            }
+            if has_expected_issues(expected_rows(s)) {
+                return .Some("Fix the checksum problem first.")
+            }
+        }
+    }
+    let dev_opt: Option<stickflash.core.RemovableDevice> = selected_device(s)
+    let dev: stickflash.core.RemovableDevice = match dev_opt {
+        .Some(d) => d
+        .None => {
+            match s.devices_error {
+                .Some(error) => return .Some("Drive scan failed: ${error}")
+                .None => {}
+            }
+            return .Some("Select a USB drive.")
+        }
+    }
+    match s.image {
+        .Some(img) => {
+            match img.windows_iso {
+                .Some(info) => {
+                    match info.other_oversized_file {
+                        .Some(path) => return .Some("${path} is larger than the 4 GiB FAT32 limit.")
+                        .None => {}
+                    }
+                    if info.needs_wim_split && !img.wim_splitter_available {
+                        return .Some("install.wim must be split. Install wimlib-imagex.")
+                    }
+                    let required: u64 = info.content_bytes.saturating_add(WINDOWS_ISO_OVERHEAD_ESTIMATE)
+                    if required > dev.size_bytes {
+                        return .Some("Not enough space: needs about ${stickflash.core.format_bytes(required)}, drive has ${stickflash.core.format_bytes(dev.size_bytes)}.")
+                    }
+                }
+                .None => {
+                    if img.size_bytes > dev.size_bytes {
+                        return .Some("Image is larger than this drive.")
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if s.image_on_device {
+        return .Some("Move the image off this drive first.")
+    }
+    .None
+}
+
+fn can_start(s: State) -> bool {
+    s.job is .None && s.outcome is .None && blocking_reason(s) is .None
+}
+
+fn temp_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.is_empty() { "/tmp" } else { v }
+        .None => "/tmp"
+    }
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn helper_path() -> std.Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.sys.Env.var("STICKFLASH_HELPER") {
+        .Some(p) => {
+            if fs_exists(p) {
+                return .Ok(p)
+            }
+            return .Err("STICKFLASH_HELPER points to a file that does not exist: ${p}")
+        }
+        .None => {}
+    }
+    let exe_res: std.Result<str, std.sys.IoError> = try { .Ok(std.sys.Process.self_path()?) } catch { e => .Err(e) }
+    let exe: str = match exe_res {
+        .Ok(p) => p
+        .Err(e) => return .Err("Could not locate the StickFlash executable: ${std.text.show(e)}")
+    }
+    let parent_res: std.Result<str, std.NotFound> = try { .Ok(std.path.parent(exe)?) } catch { e => .Err(e) }
+    let dir: str = match parent_res {
+        .Ok(d) => d
+        .Err(_) => return .Err("Could not locate the StickFlash installation folder.")
+    }
+    let candidate: str = std.path.join(dir, "stickflash-helper")
+    if fs_exists(candidate) {
+        return .Ok(candidate)
+    }
+    if fs_exists("/usr/libexec/stickflash-helper") {
+        return .Ok("/usr/libexec/stickflash-helper")
+    }
+    .Err("The helper executable was not found at ${candidate}. Build the whole workspace or install the packaged helper next to StickFlash.")
+}
+
+fn synthetic_status(code: str, message: str, total: u64) -> stickflash.core.JobStatus needs { std.sys.Clock } {
+    let err: stickflash.core.FlashError = .Platform { detail: message.clone() }
+    let st: stickflash.core.JobStatus = stickflash.core.JobStatus.failed(err, 0, total)
+    st.state = .Failed
+    st.error_code = .Some(code.clone())
+    st.message = .Some(message.clone())
+    st
+}
+
+fn failure_outcome(kind: JobKind, device: stickflash.core.RemovableDevice, display_name: str, image_path: str, image_size: u64, code: str, message: str, expected: Vec<ExpectedRow>) -> FinishedJob needs { std.sys.Clock } {
+    FinishedJob {
+        kind
+        device: device.clone()
+        display_name: display_name.clone()
+        image_path: image_path.clone()
+        image_size
+        final_status: synthetic_status(code, message, image_size)
+        expected: expected.clone()
+    }
+}
+
+fn confirm_action(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let dev_opt: Option<stickflash.core.RemovableDevice> = selected_device(s)
+    let dev: stickflash.core.RemovableDevice = match dev_opt {
+        .Some(d) => d
+        .None => return
+    }
+    if s.mode == 1 {
+        launch_job(mut s, mut cmds, .Restore, dev, "Clean FAT32 volume", "", 0, .None, [])
+        return
+    }
+    let img: ImageSelection = match s.image {
+        .Some(i) => i
+        .None => return
+    }
+    if img.digests is .None {
+        return
+    }
+    let kind: JobKind = match img.windows_iso {
+        .Some(_) => .WindowsIso
+        .None => .RawFlash
+    }
+    let scanned: Option<str> = match kind {
+        .RawFlash => match img.digests {
+            .Some(d) => .Some(d.blake3_hex())
+            .None => .None
+        }
+        _ => .None
+    }
+    let rows: Vec<ExpectedRow> = expected_rows(s)
+    launch_job(mut s, mut cmds, kind, dev, img.name.clone(), img.path.clone(), img.size_bytes, scanned, rows)
+}
+
+fn launch_job(
+    mut s: State,
+    mut cmds: ui.Cmds<Msg>,
+    kind: JobKind,
+    device: stickflash.core.RemovableDevice,
+    display_name: str,
+    image_path: str,
+    image_size: u64,
+    scanned_blake3: Option<str>,
+    expected: Vec<ExpectedRow>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    s.confirm_open = false
+    s.confirm_checked = false
+
+    let helper: str = match helper_path() {
+        .Ok(p) => p
+        .Err(message) => {
+            s.outcome = .Some(failure_outcome(kind, device, display_name, image_path, image_size, "helper_missing", message, expected))
+            return
+        }
+    }
+
+    let job_id: u64 = s.next_job_id
+    s.next_job_id += 1
+    let now_ms: u64 = stickflash.core.now_unix_ms()
+    let job_dir: str = "${temp_dir()}/stickflash-job-${job_id}-${now_ms}"
+    let mk_result: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.make_dir_all(job_dir)?) } catch { e => .Err(e) }
+    match mk_result {
+        .Ok(()) => {}
+        .Err(e) => {
+            let message: str = "Could not create a temporary job folder: ${std.text.show(e)}. Nothing was written to the drive."
+            s.outcome = .Some(failure_outcome(kind, device, display_name, image_path, image_size, "temp_dir_failed", message, expected))
+            return
+        }
+    }
+    let status_path: str = "${job_dir}/status.json"
+    let cancel_path: str = "${job_dir}/cancel"
+
+    let cmd = std.sys.command("pkexec")
+    std.sys.arg(mut cmd, helper)
+    std.sys.arg(mut cmd, "--elevated")
+    match kind {
+        .RawFlash => {
+            std.sys.arg(mut cmd, "--device")
+            std.sys.arg(mut cmd, device.id.clone())
+            std.sys.arg(mut cmd, "--image")
+            std.sys.arg(mut cmd, image_path.clone())
+        }
+        .WindowsIso => {
+            std.sys.arg(mut cmd, "--windows-iso")
+            std.sys.arg(mut cmd, "--device")
+            std.sys.arg(mut cmd, device.id.clone())
+            std.sys.arg(mut cmd, "--image")
+            std.sys.arg(mut cmd, image_path.clone())
+        }
+        .Restore => {
+            std.sys.arg(mut cmd, "--restore")
+            std.sys.arg(mut cmd, "--device")
+            std.sys.arg(mut cmd, device.id.clone())
+        }
+    }
+    std.sys.arg(mut cmd, "--status")
+    std.sys.arg(mut cmd, status_path.clone())
+    std.sys.arg(mut cmd, "--cancel")
+    std.sys.arg(mut cmd, cancel_path.clone())
+
+    let spawn_res: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        e => .Err(e)
+    }
+    match spawn_res {
+        .Ok(child) => {
+            match move std.sys.IoChild.detach(child) {
+                .Ok(_) => {}
+                .Err(err) => {
+                    let std.sys.IoDetachError { child: failed_child, error: detach_error } = move err
+                    std.sys.IoChild.abort(move failed_child)
+                    let message: str = "Could not start the elevated helper: ${std.text.show(detach_error)}"
+                    s.outcome = .Some(failure_outcome(kind, device, display_name, image_path, image_size, "elevation_failed", message, expected))
+                    return
+                }
+            }
+        }
+        .Err(e) => {
+            let message: str = "Could not launch pkexec: ${std.text.show(e)}"
+            s.outcome = .Some(failure_outcome(kind, device, display_name, image_path, image_size, "elevation_failed", message, expected))
+            return
+        }
+    }
+
+    s.outcome = .None
+    s.job = .Some(ActiveJob {
+        kind
+        device: device.clone()
+        display_name: display_name.clone()
+        image_path: image_path.clone()
+        image_size
+        scanned_blake3: scanned_blake3.clone()
+        expected: expected.clone()
+        temp_dir: job_dir
+        status_path
+        cancel_path
+        started_ms: now_ms
+        status: .None
+        cancel_requested: false
+        polls: 0
+        status_seen: false
+        speed_samples: []
+    })
+    cmds.after(std.time.millis(65), .PollJob)
+}
+
+fn poll_job(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.job is .None {
+        return
+    }
+    let status_path: str = match s.job {
+        .Some(job) => job.status_path.clone()
+        .None => return
+    }
+    let text_res: std.Result<str, std.sys.IoError> = try { .Ok(std.sys.Fs.read_text(status_path)?) } catch { std.sys.IoError { .. } => .Err(std.sys.io(std.sys.IoKind.NotFound, status_path)), std.Malformed { .. } => .Err(std.sys.io(std.sys.IoKind.Invalid, status_path)) }
+    match text_res {
+        .Ok(text) => {
+            let parsed: std.Result<stickflash.core.JobStatus, std.json.Bad> = try { .Ok(std.json.decode<stickflash.core.JobStatus>(text)?) } catch { e => .Err(e) }
+            match parsed {
+                .Ok(status) => apply_status(mut s, status, mut cmds)
+                .Err(_) => {
+                    let bp = bump_poll(mut s)
+                    if bp.0 && !bp.2 && bp.1 > 600 {
+                        finish_timeout(mut s, "helper_missing_status", "The helper did not report a status. Administrator approval may have been cancelled.")
+                        return
+                    }
+                }
+            }
+        }
+        .Err(_) => {
+            let bp = bump_poll(mut s)
+            if bp.0 && !bp.2 && bp.1 > 600 {
+                finish_timeout(mut s, "elevation_cancelled", "Administrator approval was cancelled or the helper did not start. Nothing was written to the drive.")
+                return
+            }
+        }
+    }
+    if s.job is .Some(_) {
+        cmds.after(std.time.millis(65), .PollJob)
+    }
+}
+
+fn finish_timeout(mut s: State, code: str, message: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let taken: Option<ActiveJob> = std.mem.take(mut s.job)
+    match taken {
+        .Some(job) => {
+            cleanup_job_dir(job.temp_dir)
+            let status: stickflash.core.JobStatus = synthetic_status(code, message, job.image_size)
+            s.outcome = .Some(FinishedJob {
+                kind: job.kind
+                device: job.device
+                display_name: job.display_name
+                image_path: job.image_path
+                image_size: job.image_size
+                final_status: status
+                expected: job.expected
+            })
+        }
+        .None => {}
+    }
+}
+
+fn cleanup_job_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn bump_poll(mut s: State) -> (bool, u64, bool) {
+    let taken: Option<ActiveJob> = std.mem.take(mut s.job)
+    match taken {
+        .Some(job) => {
+            job.polls += 1
+            let out: (bool, u64, bool) = (true, job.polls, job.status_seen)
+            s.job = .Some(job)
+            out
+        }
+        .None => (false, 0, false)
+    }
+}
+
+fn apply_status(mut s: State, status: stickflash.core.JobStatus, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let terminal: bool = status.state.is_terminal()
+    let taken: Option<ActiveJob> = std.mem.take(mut s.job)
+    match taken {
+        .Some(job) => {
+            job.status_seen = true
+            let is_new: bool = match job.status {
+                .Some(old) => old.updated_at_ms != status.updated_at_ms
+                .None => true
+            }
+            if is_new && status.bytes_per_second > 0 && !terminal {
+                job.speed_samples.push(status.bytes_per_second)
+                if job.speed_samples.len() > 48 {
+                    let _ = job.speed_samples.remove(0) ?? 0u64
+                }
+            }
+            job.status = .Some(status.clone())
+            s.job = .Some(job)
+        }
+        .None => {}
+    }
+    if terminal {
+        finish_job(mut s)
+    }
+}
+
+fn finish_job(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let taken: Option<ActiveJob> = std.mem.take(mut s.job)
+    let job: ActiveJob = match taken {
+        .Some(j) => j
+        .None => return
+    }
+    let final_status: stickflash.core.JobStatus = match job.status {
+        .Some(st) => st
+        .None => synthetic_status("helper_exited", "The helper exited without reporting a status.", job.image_size)
+    }
+    if final_status.state is .Success {
+        match job.kind {
+            .RawFlash => {
+                let source: Option<str> = final_status.source_blake3
+                let verified: Option<str> = final_status.verified_blake3
+                let source_matches: bool = match source {
+                    .Some(src) => match job.scanned_blake3 {
+                        .Some(scan) => src == scan
+                        .None => false
+                    }
+                    .None => false
+                }
+                let verified_matches: bool = match source {
+                    .Some(src) => match verified {
+                        .Some(ver) => ver == src
+                        .None => false
+                    }
+                    .None => false
+                }
+                if !source_matches {
+                    final_status.state = .Failed
+                    final_status.error_code = .Some("expected_changed")
+                    final_status.message = .Some("The image changed after it was scanned, so the flash no longer matches the checksum you reviewed. The drive does not contain the reviewed image. Flash it again using a stable copy of the file.")
+                } else if !verified_matches {
+                    final_status.state = .Failed
+                    final_status.error_code = .Some("verification_mismatch")
+                    final_status.message = .Some("The helper did not report matching source and read-back digests. The drive is NOT verified; flash it again or try another drive.")
+                }
+            }
+            .WindowsIso => {
+                let source: Option<str> = final_status.source_blake3
+                let verified: Option<str> = final_status.verified_blake3
+                let ok: bool = match source {
+                    .Some(src) => match verified {
+                        .Some(ver) => ver == src
+                        .None => false
+                    }
+                    .None => false
+                }
+                if !ok {
+                    final_status.state = .Failed
+                    final_status.error_code = .Some("verification_mismatch")
+                    final_status.message = .Some("The helper did not report matching content and read-back digests for the Windows installer. The drive is NOT verified; run the operation again.")
+                }
+            }
+            .Restore => {}
+        }
+    }
+    cleanup_job_dir(job.temp_dir)
+    s.outcome = .Some(FinishedJob {
+        kind: job.kind
+        device: job.device
+        display_name: job.display_name
+        image_path: job.image_path
+        image_size: job.image_size
+        final_status
+        expected: job.expected
+    })
+}
+
+fn start_over(mut s: State) needs { std.sys.Fs } {
+    let mode: u64 = 0
+    let keep_image: bool = false
+    match s.outcome {
+        .Some(fin) => {
+            let success: bool = fin.final_status.state is .Success
+            mode = if fin.kind is .Restore { 1 } else { 0 }
+            keep_image = !success
+        }
+        .None => {}
+    }
+    s.mode = mode
+    s.outcome = .None
+    s.selected_device = .None
+    s.confirm_open = false
+    s.confirm_checked = false
+    if !keep_image {
+        clear_image(mut s)
+    }
+    refresh_devices(mut s)
+}
+
+fn expected_rows_text(rows: Vec<ExpectedRow>) -> str {
+    let out: str = ""
+    for i in 0..rows.len() {
+        let st: str = match rows[i].state {
+            .Unknown => "unknown"
+            .Match => "match"
+            .Mismatch => "MISMATCH"
+            .Error => "error"
+        }
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push("${rows[i].label}: ${rows[i].detail} [${st}]")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Visual tokens (matching the Rust GPUI palette)
+// ---------------------------------------------------------------------------
+
+fn c_bg() -> ui.Color { ui.Color.from_rgb(0xF6F5F2, 1.0) }
+fn c_surface() -> ui.Color { ui.Color.from_rgb(0xFFFFFF, 1.0) }
+fn c_surface2() -> ui.Color { ui.Color.from_rgb(0xFAF9F6, 1.0) }
+fn c_border() -> ui.Color { ui.Color.from_rgb(0xE5E2DB, 1.0) }
+fn c_border_strong() -> ui.Color { ui.Color.from_rgb(0xCECAC1, 1.0) }
+fn c_text() -> ui.Color { ui.Color.from_rgb(0x181A1D, 1.0) }
+fn c_dim() -> ui.Color { ui.Color.from_rgb(0x5E646C, 1.0) }
+fn c_faint() -> ui.Color { ui.Color.from_rgb(0x8E9399, 1.0) }
+fn c_accent() -> ui.Color { ui.Color.from_rgb(0x2563EB, 1.0) }
+fn c_accent_soft() -> ui.Color { ui.Color.from_rgb(0xEDF3FF, 1.0) }
+fn c_ink() -> ui.Color { ui.Color.from_rgb(0x181A1D, 1.0) }
+fn c_on_ink() -> ui.Color { ui.Color.from_rgb(0xFFFFFF, 1.0) }
+fn c_success() -> ui.Color { ui.Color.from_rgb(0x187D4C, 1.0) }
+fn c_success_soft() -> ui.Color { ui.Color.from_rgb(0xE8F4EE, 1.0) }
+fn c_warning() -> ui.Color { ui.Color.from_rgb(0xA3610A, 1.0) }
+fn c_danger() -> ui.Color { ui.Color.from_rgb(0xC9403F, 1.0) }
+fn c_danger_soft() -> ui.Color { ui.Color.from_rgb(0xFAECEB, 1.0) }
+
+fn txt(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+fn primary_button(disabled: bool) -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 10.0, fill: true, disabled }
+}
+
+fn secondary_button() -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0 }
+}
+
+fn ghost_button() -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }
+}
+
+fn danger_button(disabled: bool) -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: .Danger, size: .Md, radius: 8.0, disabled }
+}
+
+// ---------------------------------------------------------------------------
+// Header / footer
+// ---------------------------------------------------------------------------
+
+fn draw_logo(mut v: ui.View<Msg>) {
+    let tile = v.style(ui.Style { radius: 8.0, bg: .Some(c_ink()) })
+    let white = v.style(ui.Style { bg: .Some(c_on_ink()) })
+    v.col("logo", ui.Box { style: tile, w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.row("pins", ui.Box { gap: 3.0, h: .Hug, w: .Hug }) { mut v =>
+            v.rect("pin1", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 7.0 }, style: white })
+            v.rect("pin2", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 7.0 }, style: white })
+        }
+        v.rect("stem", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 8.0 }, style: white })
+    }
+}
+
+fn draw_header(s: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(24.0, 12.0) })
+    let line = v.style(ui.Style { bg: .Some(c_border()) })
+    let brand = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c_text()) })
+    v.col("header", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        v.row("header_row", ui.Box { w: .Fill, align: .Center, gap: 18.0, style: bar }) { mut v =>
+            v.row("brand", ui.Box { gap: 10.0, align: .Center, w: .Hug }) { mut v =>
+                draw_logo(mut v)
+                v.text("brand_name", "StickFlash", brand)
+            }
+            if s.job is .None && s.outcome is .None {
+                v.row("tabs", ui.Box { gap: 20.0, align: .Center, w: .Hug }) { mut v =>
+                    for i in 0..2u64 {
+                        let label: str = if i == 0 { "Flash" } else { "Restore" }
+                        let active: bool = s.mode == i
+                        let tab_text = v.style(ui.Style {
+                            font: ui.Font.sized(13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+                            color: .Some(if active { c_text() } else { c_dim() })
+                        })
+                        let underline = v.style(ui.Style { bg: .Some(if active { c_accent() } else { ui.Color.clear() }) })
+                        v.col_ix(i, ui.Box { gap: 6.0, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                            v.on_click(.SetMode(i))
+                            v.text("tab_label", label, tab_text)
+                            v.rect("tab_underline", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: underline })
+                        }
+                    }
+                }
+            }
+            v.space()
+            v.row("status", ui.Box { gap: 6.0, align: .Center, w: .Hug }) { mut v =>
+                let dot = v.style(ui.Style { bg: .Some(c_success()), radius: 4.0 })
+                v.rect("status_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+                v.text("status_text", "Offline", txt(mut v, 11.5, ui.FACE_MEDIUM, c_dim()))
+                v.text("status_ver", "v0.1.0", txt(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+            }
+        }
+        v.rect("header_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+    }
+}
+
+fn draw_footer(mut v: ui.View<Msg>) {
+    let line = v.style(ui.Style { bg: .Some(c_border()) })
+    v.col("footer", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        v.rect("footer_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+        v.row("footer_row", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
+            v.text("license", "MIT License", txt(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+            v.space()
+            v.text("privacy", "No network · No telemetry · No ads", txt(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device section (shared between Flash and Restore)
+// ---------------------------------------------------------------------------
+
+fn draw_device_section(s: State, mut v: ui.View<Msg>) {
+    let head = txt(mut v, 10.5, ui.FACE_SEMIBOLD, c_faint())
+    let line = v.style(ui.Style { bg: .Some(c_border()) })
+    v.col("devices", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("devices_head", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            v.text("devices_title", "USB DRIVE", head)
+            v.space()
+            ui.kit.button(mut v, "refresh", "Refresh", ghost_button(), .Light, .RefreshDevices)
+        }
+        match s.devices_error {
+            .Some(error) => {
+                v.text("device_error", "Drive scan failed: ${error}", txt(mut v, 12.0, ui.FACE_REGULAR, c_warning()))
+            }
+            .None => {}
+        }
+        if s.devices.len() == 0 {
+            v.col("empty_devices", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("empty_title", "No removable USB drives found.", txt(mut v, 13.0, ui.FACE_MEDIUM, c_text()))
+                v.text("empty_hint", "Connect a drive and press Refresh.", txt(mut v, 11.5, ui.FACE_REGULAR, c_dim()))
+            }
+        }
+        for i in 0..s.devices.len() {
+            let dev: stickflash.core.RemovableDevice = s.devices[i].clone()
+            let selected: bool = match s.selected_device {
+                .Some(id) => id == dev.id
+                .None => false
+            }
+            let id_for_msg: str = dev.id.clone()
+            let row_bg: ui.Color = if selected { c_accent_soft() } else { ui.Color.clear() }
+            let row_border: ui.Color = if selected { c_accent() } else { c_border() }
+            let row_st = v.style(ui.Style {
+                pad: ui.Insets.xy(12.0, 10.0), radius: 9.0, bg: .Some(row_bg),
+                border_w: 1.0, border: .Some(row_border),
+                hover_bg: .Some(if selected { c_accent_soft() } else { c_surface2() })
+            })
+            let radio_bg: ui.Color = if selected { c_accent() } else { c_surface() }
+            let radio_border: ui.Color = if selected { c_accent() } else { c_border_strong() }
+            let radio_st = v.style(ui.Style { bg: .Some(radio_bg), border_w: 1.5, border: .Some(radio_border), radius: 8.0 })
+            let dot_st = v.style(ui.Style { bg: .Some(c_on_ink()), radius: 3.0 })
+            v.row_ix(i, ui.Box { style: row_st, w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                v.on_click(.SelectDevice { id: id_for_msg })
+                v.col("radio", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: radio_st }) { mut v =>
+                    if selected {
+                        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                    }
+                }
+                v.col("dev_info", ui.Box { gap: 2.0, w: .Fill, h: .Hug }) { mut v =>
+                    v.text("name", dev.name, txt(mut v, 13.0, ui.FACE_SEMIBOLD, c_text()))
+                    v.row("meta", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.text("size", stickflash.core.format_bytes(dev.size_bytes), txt(mut v, 11.5, ui.FACE_REGULAR, c_dim()))
+                        v.text("mounts", "· ${dev.mount_summary()}", txt(mut v, 11.5, ui.FACE_REGULAR, c_dim()))
+                    }
+                }
+                v.text("fp", dev.fingerprint, txt(mut v, 11.0, ui.FACE_MONO, c_faint()))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flash / Restore setup
+// ---------------------------------------------------------------------------
+
+fn draw_image_section(s: State, mut v: ui.View<Msg>) {
+    let line = v.style(ui.Style { bg: .Some(c_border()) })
+    v.col("image_section", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        v.col("choose", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+            v.row("choose_head", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.col("choose_label", ui.Box { gap: 2.0, w: .Hug, h: .Hug }) { mut v =>
+                    v.text("choose_title", "Choose image", txt(mut v, 13.5, ui.FACE_SEMIBOLD, c_text()))
+                    v.text("choose_hint", "IMG, ISO, RAW, BIN", txt(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+                }
+                v.space()
+                let plus_label: str = if s.picker_open { "−" } else { "+" }
+                ui.kit.button(mut v, "toggle_picker", plus_label, ui.kit.ButtonStyle { kind: .Ghost, size: .Md, radius: 14.0 }, .Light, .TogglePicker)
+            }
+            let image_opt: Option<ImageSelection> = s.image
+            match image_opt {
+                .None => {
+                    if s.picker_open {
+                        v.row("picker_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                            v.field("image_path", "Image path", s.image_path, ui.FieldSpec { w: .Fill }, |move value| .SetImagePath { value: move value })
+                            ui.kit.button(mut v, "load_image", "Load", secondary_button(), .Light, .LoadImage)
+                        }
+                    }
+                }
+                .Some(img) => {
+                    if s.picker_open {
+                        v.row("picker_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                            v.field("image_path", "Image path", s.image_path, ui.FieldSpec { w: .Fill }, |move value| .SetImagePath { value: move value })
+                            ui.kit.button(mut v, "load_image", "Load", secondary_button(), .Light, .LoadImage)
+                        }
+                    }
+                    if img.scanning {
+                        let frac: f32 = if img.scan_total == 0 { 0.0 } else { img.scan_done.to_f32() / img.scan_total.to_f32() }
+                        v.text("scan_text", "${img.name} — hashing ${stickflash.core.format_bytes(img.scan_done)} / ${stickflash.core.format_bytes(img.scan_total)}", txt(mut v, 12.0, ui.FACE_REGULAR, c_dim()))
+                        ui.kit.progress_bar(mut v, "scan_bar", frac, 600.0, .Light)
+                    } else {
+                        match img.scan_failed {
+                            .Some(error) => {
+                                v.text("scan_error", "Can't use this image: ${error}", txt(mut v, 12.0, ui.FACE_REGULAR, c_danger()))
+                            }
+                            .None => {
+                                v.row("image_summary", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                    v.text("image_name", img.name, txt(mut v, 12.5, ui.FACE_MEDIUM, c_text()))
+                                    v.text("image_size", "· ${stickflash.core.format_bytes(img.size_bytes)}", txt(mut v, 12.0, ui.FACE_REGULAR, c_dim()))
+                                    v.space()
+                                    ui.kit.button(mut v, "clear_image", "Clear", ghost_button(), .Light, .ClearImage)
+                                }
+                                match img.digests {
+                                    .Some(d) => {
+                                        let digest_box = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, bg: .Some(c_surface2()) })
+                                        v.col("digests", ui.Box { gap: 3.0, style: digest_box }) { mut v =>
+                                            v.text("b3", "BLAKE3  ${d.blake3_hex()}", txt(mut v, 11.0, ui.FACE_MONO, c_dim()))
+                                            v.text("sha", "SHA-256 ${d.sha256_hex()}", txt(mut v, 11.0, ui.FACE_MONO, c_dim()))
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                match img.windows_iso {
+                                    .Some(info) => {
+                                        v.text("iso_kind", "Windows installer ISO detected (install image: ${std.text.upper(info.install_kind)}).", txt(mut v, 11.5, ui.FACE_REGULAR, c_warning()))
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.rect("image_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+    }
+}
+
+fn draw_card_note(mut v: ui.View<Msg>, text: str) {
+    let line = v.style(ui.Style { bg: .Some(c_border()) })
+    v.col("card_note", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        v.rect("note_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+        v.row("note_row", ui.Box { w: .Fill, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
+            v.text("note_text", text, txt(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+fn draw_expected_section(s: State, mut v: ui.View<Msg>) {
+    let rows: Vec<ExpectedRow> = expected_rows(s)
+    let card = v.style(ui.Style {
+        radius: 14.0, corners: .Squircle, bg: .Some(c_surface()),
+        border_w: 1.0, border: .Some(c_border()), pad: ui.Insets.all(18.0)
+    })
+    v.col("expected_section", ui.Box { w: .Fill, gap: 8.0, style: card }) { mut v =>
+        v.text("expected_title", "EXPECTED CHECKSUM (OPTIONAL)", txt(mut v, 10.5, ui.FACE_SEMIBOLD, c_faint()))
+        v.field("expected_input", "blake3:<hex> or sha256:<hex>", s.expected_input, ui.FieldSpec { w: .Fill }, |move value| .SetExpected { value: move value })
+        if rows.len() > 0 {
+            v.text("expected_rows", expected_rows_text(rows), txt(mut v, 11.0, ui.FACE_MONO, c_dim()))
+        } else {
+            v.text("expected_hint", "Sidecars <image>.blake3 and <image>.sha256 are checked automatically.", txt(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+fn draw_blocking(reason: Option<str>, mut v: ui.View<Msg>) {
+    match reason {
+        .Some(msg) => {
+            v.row("blocking_row", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                v.text("blocking", msg, txt(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+            }
+        }
+        .None => {}
+    }
+}
+
+fn draw_flash_view(s: State, mut v: ui.View<Msg>) {
+    v.col("page_head", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.text("page_title", "Flash", txt(mut v, 28.0, ui.FACE_SEMIBOLD, c_text()))
+        v.text("page_sub", "Write a raw image, or build a Windows installer USB.", txt(mut v, 12.5, ui.FACE_REGULAR, c_dim()))
+    }
+    let card = v.style(ui.Style {
+        radius: 14.0, corners: .Squircle, bg: .Some(c_surface()),
+        border_w: 1.0, border: .Some(c_border()), clip_children: true
+    })
+    v.col("flash_card", ui.Box { w: .Fill, gap: 0.0, style: card }) { mut v =>
+        draw_image_section(s, mut v)
+        let line = v.style(ui.Style { bg: .Some(c_border()) })
+        v.rect("mid_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+        draw_device_section(s, mut v)
+        draw_card_note(mut v, "Removable USB drives only. System disks are always rejected.")
+    }
+    let disabled: bool = !can_start(s)
+    v.col("primary_row", ui.Box { w: .Fill }) { mut v =>
+        ui.kit.button(mut v, "primary", "Flash USB drive", primary_button(disabled), .Light, .OpenConfirm)
+    }
+    let reason: Option<str> = blocking_reason(s)
+    if reason is .None {
+        draw_expected_section(s, mut v)
+    } else {
+        draw_blocking(reason, mut v)
+        draw_expected_section(s, mut v)
+    }
+}
+
+fn draw_restore_view(s: State, mut v: ui.View<Msg>) {
+    v.col("page_head", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.text("page_title", "Restore", txt(mut v, 28.0, ui.FACE_SEMIBOLD, c_text()))
+        v.col("page_sub", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("sub1", "Rebuild a removable USB drive as a clean MBR + FAT32 volume (label STICKFLASH).", txt(mut v, 12.5, ui.FACE_REGULAR, c_dim()))
+            v.text("sub2", "Old data clusters are left unallocated; this is a quick format, not a secure erase.", txt(mut v, 12.5, ui.FACE_REGULAR, c_dim()))
+        }
+    }
+    let card = v.style(ui.Style {
+        radius: 14.0, corners: .Squircle, bg: .Some(c_surface()),
+        border_w: 1.0, border: .Some(c_border()), clip_children: true
+    })
+    v.col("restore_card", ui.Box { w: .Fill, gap: 0.0, style: card }) { mut v =>
+        draw_device_section(s, mut v)
+        draw_card_note(mut v, "Minimum capacity 64 MiB · MBR limit 2 TiB · 512-byte sectors.")
+    }
+    let disabled: bool = !can_start(s)
+    v.col("primary_row", ui.Box { w: .Fill }) { mut v =>
+        ui.kit.button(mut v, "primary", "Restore drive", primary_button(disabled), .Light, .OpenConfirm)
+    }
+    let reason: Option<str> = blocking_reason(s)
+    draw_blocking(reason, mut v)
+}
+
+// ---------------------------------------------------------------------------
+// Progress / outcome
+// ---------------------------------------------------------------------------
+
+fn stat_block(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    let block = v.style(ui.Style { pad: ui.Insets.xy(12.0, 10.0), radius: 9.0, bg: .Some(c_surface2()), border_w: 1.0, border: .Some(c_border()) })
+    v.col(key, ui.Box { gap: 3.0, style: block }) { mut v =>
+        v.text("label", label, txt(mut v, 9.5, ui.FACE_SEMIBOLD, c_faint()))
+        v.text("value", value, txt(mut v, 12.0, ui.FACE_MONO, c_text()))
+    }
+}
+
+fn draw_progress_view(job: ActiveJob, mut v: ui.View<Msg>) {
+    let kind_title: str = match job.kind {
+        .RawFlash => "Flashing image"
+        .WindowsIso => "Building Windows USB"
+        .Restore => "Restoring drive"
+    }
+    v.col("progress_head", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.text("page_title", kind_title, txt(mut v, 28.0, ui.FACE_SEMIBOLD, c_text()))
+        v.text("page_sub", "${job.display_name} → ${job.device.name}", txt(mut v, 12.5, ui.FACE_REGULAR, c_dim()))
+    }
+    let card = v.style(ui.Style {
+        radius: 14.0, corners: .Squircle, bg: .Some(c_surface()),
+        border_w: 1.0, border: .Some(c_border()), pad: ui.Insets.all(18.0)
+    })
+    v.col("progress_card", ui.Box { w: .Fill, gap: 14.0, style: card }) { mut v =>
+        let state_word: str = match job.status {
+            .Some(st) => match st.state {
+                .Starting => "Starting"
+                .Preparing => "Preparing installation files"
+                .Writing => "Writing image"
+                .Verifying => "Verifying every byte"
+                .Success => "Success"
+                .Failed => "Failed"
+                .Cancelled => "Cancelled"
+            }
+            .None => "Waiting for administrator approval…"
+        }
+        v.row("state_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            v.text("progress_state", state_word, txt(mut v, 13.5, ui.FACE_SEMIBOLD, c_text()))
+            v.space()
+            if job.cancel_requested {
+                v.text("cancel_wait", "Cancelling…", txt(mut v, 11.5, ui.FACE_REGULAR, c_dim()))
+            }
+        }
+        match job.status {
+            .Some(st) => {
+                let frac: f32 = if st.total_bytes == 0 { 0.0 } else { st.done_bytes.to_f32() / st.total_bytes.to_f32() }
+                ui.kit.progress_bar(mut v, "job_bar", frac, 620.0, .Light)
+                v.row("stats1", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    v.col("c1", ui.Box { w: .Fill, h: .Hug }) { mut v => stat_block(mut v, "sb1", "SPEED", stickflash.core.format_speed(st.bytes_per_second)) }
+                    v.col("c2", ui.Box { w: .Fill, h: .Hug }) { mut v => stat_block(mut v, "sb2", "ELAPSED", stickflash.core.format_duration_ms(st.elapsed_ms)) }
+                }
+                v.row("stats2", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    v.col("c3", ui.Box { w: .Fill, h: .Hug }) { mut v => stat_block(mut v, "sb3", "ETA", if st.eta_ms == 0 { "—" } else { stickflash.core.format_duration_ms(st.eta_ms) }) }
+                    v.col("c4", ui.Box { w: .Fill, h: .Hug }) { mut v => stat_block(mut v, "sb4", "BYTES", "${stickflash.core.format_bytes(st.done_bytes)} / ${stickflash.core.format_bytes(st.total_bytes)}") }
+                }
+            }
+            .None => {}
+        }
+        let cancel_style = danger_button(job.cancel_requested)
+        ui.kit.button(mut v, "cancel_job", if job.cancel_requested { "Cancelling…" } else { "Cancel" }, cancel_style, .Light, .CancelJob)
+    }
+}
+
+fn draw_outcome_view(fin: FinishedJob, s: State, mut v: ui.View<Msg>) {
+    let st: stickflash.core.JobStatus = fin.final_status.clone()
+    let success: bool = st.state is .Success
+    let cancelled: bool = st.state is .Cancelled
+    let heading: str = if success { "All done" } else if cancelled { "Cancelled" } else { "Something went wrong" }
+    let what: str = match fin.kind {
+        .RawFlash => "Flash"
+        .WindowsIso => "Windows USB"
+        .Restore => "Restore"
+    }
+    v.col("outcome_head", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.text("page_title", heading, txt(mut v, 28.0, ui.FACE_SEMIBOLD, c_text()))
+        v.text("page_sub", "${what}: ${fin.display_name} → ${fin.device.name}", txt(mut v, 12.5, ui.FACE_REGULAR, c_dim()))
+    }
+    let card_border: ui.Color = if success { c_border() } else if cancelled { c_border() } else { c_border() }
+    let card = v.style(ui.Style {
+        radius: 14.0, corners: .Squircle, bg: .Some(c_surface()),
+        border_w: 1.0, border: .Some(card_border), pad: ui.Insets.all(18.0)
+    })
+    v.col("outcome_card", ui.Box { w: .Fill, gap: 12.0, style: card }) { mut v =>
+        if success {
+            let pill = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), radius: 999.0, bg: .Some(c_success_soft()) })
+            v.row("status_pill", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: pill }) { mut v =>
+                v.text("pill", "Verified", txt(mut v, 11.5, ui.FACE_SEMIBOLD, c_success()))
+            }
+        } else if !cancelled {
+            let pill = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), radius: 999.0, bg: .Some(c_danger_soft()) })
+            v.row("status_pill", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: pill }) { mut v =>
+                v.text("pill", "Failed", txt(mut v, 11.5, ui.FACE_SEMIBOLD, c_danger()))
+            }
+        }
+        match st.message {
+            .Some(message) => v.text("outcome_message", message, txt(mut v, 13.0, ui.FACE_REGULAR, c_text())),
+            .None => {}
+        }
+        match st.error_code {
+            .Some(code) => v.text("outcome_code", "Code: ${code}", txt(mut v, 11.5, ui.FACE_MONO, c_dim())),
+            .None => {}
+        }
+        match st.error_offset {
+            .Some(offset) => v.text("outcome_offset", "First mismatch offset: ${offset}", txt(mut v, 12.0, ui.FACE_MONO, c_dim())),
+            .None => {}
+        }
+        if st.source_blake3 is .Some(_) || st.verified_blake3 is .Some(_) {
+            let digest_box = v.style(ui.Style { pad: ui.Insets.all(10.0), radius: 9.0, bg: .Some(c_surface2()) })
+            v.col("outcome_digests", ui.Box { w: .Fill, gap: 4.0, style: digest_box }) { mut v =>
+                match st.source_blake3 {
+                    .Some(b3) => v.text("outcome_b3", "SOURCE   ${b3}", txt(mut v, 10.5, ui.FACE_MONO, c_dim())),
+                    .None => {}
+                }
+                match st.verified_blake3 {
+                    .Some(b3) => v.text("outcome_verified", "VERIFIED ${b3}", txt(mut v, 10.5, ui.FACE_MONO, c_dim())),
+                    .None => {}
+                }
+            }
+        }
+        if fin.expected.len() > 0 {
+            v.text("outcome_expected", expected_rows_text(fin.expected.clone()), txt(mut v, 11.0, ui.FACE_MONO, c_dim()))
+        }
+    }
+    v.row("outcome_actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        v.col("a1", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            ui.kit.button(mut v, "start_over", "Start over", primary_button(false), .Light, .StartOver)
+        }
+        if success {
+            if s.mode == 0 {
+                v.col("a2", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    ui.kit.button(mut v, "same_image", "Flash same image again", secondary_button(), .Light, .SameImage)
+                }
+            }
+        } else {
+            v.col("a2", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                ui.kit.button(mut v, "retry", "Retry", secondary_button(), .Light, .Retry)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Confirmation dialog
+// ---------------------------------------------------------------------------
+
+fn confirm_label(s: State) -> str {
+    match selected_device(s) {
+        .Some(dev) => {
+            let what: str = if s.mode == 1 { "Restore" } else { "Flash" }
+            match s.image {
+                .Some(img) => if s.mode == 0 { "${what} ${img.name} to ${dev.name} (${dev.mount_summary()})?" } else { "Restore ${dev.name} (${dev.mount_summary()})?" }
+                .None => "Restore ${dev.name} (${dev.mount_summary()})?"
+            }
+        }
+        .None => "No drive selected."
+    }
+}
+
+fn confirm_check_label(s: State) -> str {
+    match selected_device(s) {
+        .Some(dev) => "I understand that everything on ${dev.name} (${dev.mount_summary()}) will be erased."
+        .None => "I understand that everything on the selected drive will be erased."
+    }
+}
+
+fn confirm_buttons(mut v: ui.View<Msg>, disabled: bool) {
+    v.row("confirm_actions", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+        ui.kit.button(mut v, "confirm_cancel", "Cancel", secondary_button(), .Light, .CloseConfirm)
+        ui.kit.button(mut v, "confirm_ok", "Erase and continue", danger_button(disabled), .Light, .ConfirmAction)
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(c_bg()) })
+    v.col("app", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root }) { mut v =>
+        draw_header(s, mut v)
+        v.col("body", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(24.0, 30.0), gap: 0.0 }) { mut v =>
+            v.col("content", ui.Box { w: .Fixed { pt: 660.0 }, h: .Hug, gap: 16.0 }) { mut v =>
+                match s.outcome {
+                    .Some(fin) => draw_outcome_view(fin, s, mut v),
+                    .None => match s.job {
+                        .Some(job) => draw_progress_view(job, mut v),
+                        .None => if s.mode == 0 { draw_flash_view(s, mut v) } else { draw_restore_view(s, mut v) },
+                    },
+                }
+            }
+        }
+        draw_footer(mut v)
+    }
+
+    ui.kit.dialog(mut v, "confirm_dialog", s.confirm_open, "Confirm destructive action", .Light, .CloseConfirm, |mut v| {
+        let label_style = txt(mut v, 12.5, ui.FACE_REGULAR, c_dim())
+        v.text("confirm_label", confirm_label(s), label_style)
+        let check_label: str = confirm_check_label(s)
+        ui.kit.checkbox(
+            mut v,
+            "confirm_check",
+            check_label,
+            if s.confirm_checked { .Checked } else { .Unchecked },
+            .ToggleConfirm,
+            .Light,
+        )
+        confirm_buttons(mut v, !s.confirm_checked)
+    })
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { ui.WindowHost, std.sys.Host } {
+        let initial: State = State {}
+        let boot: State = initial
+        refresh_devices(mut boot)
+        ui.run("StickFlash", 860.0, 720.0, move boot, draw, |mut s, move msg, move cmds| -> ui.Cmds<Msg> {
+            update(mut s, move msg, move cmds)
+        })
+    }
+}
+
+test "formats expected rows" {
+    let rows: Vec<ExpectedRow> = [ExpectedRow { label: "x", detail: "d", state: .Match }]
+    assert expected_rows_text(rows) == "x: d [match]"
+}
+
+test "blocking reason needs an image" {
+    let s: State = State {}
+    assert blocking_reason(s) is .Some("Choose an image or Windows ISO.")
+}
+
+test "loads and scans an image" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sf_app_scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let image: str = "${root}/image.bin"
+        let payload: Vec<u8> = std.bytes.of_str("stickflash blood port payload")
+        std.sys.Fs.write(image, payload)?
+        let s: State = State {}
+        s.image_path = image
+        let cmds = ui.Cmds.new<Msg>()
+        let cmds2 = update(mut s, .LoadImage, move cmds)
+        let _ = cmds2
+        let guard: u64 = 0
+        while guard < 8 && (s.image is .Some(_)) {
+            let j = ui.Cmds.new<Msg>()
+            let keep = update(mut s, .ScanTick, move j)
+            let _ = keep
+            guard += 1
+            match s.image {
+                .Some(img) => if !img.scanning { break }
+                .None => break
+            }
+        }
+        match s.image {
+            .Some(img) => {
+                match img.digests {
+                    .Some(d) => {
+                        assert d.size_bytes == payload.len()
+                        assert d.blake3 == stickflash.core.blake3_bytes(payload.view_of())
+                        assert d.sha256 == stickflash.core.sha256_bytes(payload.view_of())
+                    }
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "draws setup view headlessly" {
+    provide { ui.WindowHost } {
+        let w = ui.Scene.open<Msg>(64, 860.0, 720.0)
+        let sh = ui.FakeShell {}
+        let s: State = State {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "draws confirmation dialog and outcome headlessly" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s: State = State {}
+        s.confirm_open = true
+        let w = ui.Scene.open<Msg>(64, 860.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        let dev: stickflash.core.RemovableDevice = stickflash.core.RemovableDevice {
+            id: "linux:sdb:ABC:1000"
+            name: "Test USB"
+            size_bytes: 16_000_000_000
+            bus: "USB"
+            mounts: ["/media/user/USB"]
+            fingerprint: "…ABC"
+        }
+        let st: stickflash.core.JobStatus = stickflash.core.JobStatus {
+            state: .Success
+            done_bytes: 100
+            total_bytes: 100
+            elapsed_ms: 120
+            message: .Some("Every byte was written and read back identically.")
+            error_code: .None
+            error_offset: .None
+            source_blake3: .Some("abc")
+            verified_blake3: .Some("abc")
+            bytes_per_second: 0
+            eta_ms: 0
+            updated_at_ms: 0
+        }
+        let s2: State = State {}
+        s2.outcome = .Some(FinishedJob {
+            kind: .RawFlash
+            device: dev
+            display_name: "image.img"
+            image_path: "/tmp/image.img"
+            image_size: 100
+            final_status: st
+            expected: []
+        })
+        let w2 = ui.Scene.open<Msg>(64, 860.0, 720.0)
+        let _ = w2.step_with(s2, mut sh, ui.OutlineText {}, draw)
+    }
+}

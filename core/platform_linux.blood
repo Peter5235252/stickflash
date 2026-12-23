@@ -1,0 +1,65 @@
+/// Linux raw-device FFI primitives: low-level libc calls beyond `std.os.Libc`
+/// and a page-aligned buffer for O_DIRECT verification reads.
+namespace stickflash.core
+
+pub extern service OsSys {
+    fn umount2(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2";
+    fn geteuid() -> u32 = "geteuid";
+    fn aligned_alloc(alignment: u64, size: u64) -> std.ffi.MutPtr<u8> = "aligned_alloc";
+    fn free(ptr: std.ffi.MutPtr<u8>) = "free";
+    fn close_fd(fd: i32) -> i32 = "close";
+    fn pread_ptr(fd: i32, buf: std.ffi.MutPtr<u8>, count: u64, offset: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn pwrite_buf(fd: i32, buf: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn ioctl_flush(fd: i32, request: u64) -> i32 = "ioctl";
+    fn fsync_fd(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
+}
+
+pub const ALIGN: u64 = 4096
+/// Linux x86-64 `O_DIRECT` from `<asm-generic/fcntl.h>`.
+pub const O_DIRECT: i32 = 0x4000
+/// Linux `BLKFLSBUF` from `<linux/fs.h>`.
+pub const BLKFLSBUF: u64 = 0x1261
+
+pub fn errno_flash(context: str, code: i32) -> FlashError {
+    FlashError.io(context, std.sys.io_of(code, ""))
+}
+
+pub fn open_raw_device(path: str, flags: i32) -> std.Result<i32, std.os.Errno> needs { std.os.Libc } {
+    let fd_result: std.Result<std.os.Fd, std.os.Errno> = try {
+        .Ok(std.os.open(path, flags, 0u32)?)
+    } catch {
+        e => .Err(e)
+    }
+    match fd_result {
+        .Ok(fd) => .Ok(std.os.into_raw(move fd))
+        .Err(e) => .Err(e)
+    }
+}
+
+pub struct AlignedBuffer {
+    pub ptr: std.ffi.MutPtr<u8>
+    pub len: u64
+}
+
+pub fn AlignedBuffer.new(len: u64) -> AlignedBuffer needs { OsSys } {
+    let alloc_len: u64 = if len < 1 { 1 } else { len }
+    let rounded: u64 = ((alloc_len + ALIGN - 1) / ALIGN) * ALIGN
+    let ptr: std.ffi.MutPtr<u8> = OsSys.aligned_alloc(ALIGN, rounded)
+    AlignedBuffer { ptr, len: alloc_len }
+}
+
+pub fn AlignedBuffer.free(move b: AlignedBuffer) needs { OsSys } {
+    OsSys.free(b.ptr)
+}
+
+pub fn AlignedBuffer.push_u64_le_words(mut b: AlignedBuffer, mut out: std.bytes.Bytes, count: u64) needs { std.Unsafe } {
+    let word_ptr: std.ffi.MutPtr<u64> = std.ffi.MutPtr<u64>.from_raw(b.ptr.raw())
+    let words: u64 = count / 8
+    let tail: u64 = count - words * 8
+    for i in 0..words {
+        out.push_u64_le(word_ptr.read_at(i))
+    }
+    for i in 0..tail {
+        out.push_byte(b.ptr.read_at(words * 8 + i))
+    }
+}

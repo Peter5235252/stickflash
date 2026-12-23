@@ -1,0 +1,644 @@
+/// StickFlash's minimal privileged helper (Blood port).
+namespace stickflash.helper
+
+const VERSION: str = "0.1.0"
+const EXIT_OK: u8 = 0
+const EXIT_ERROR: u8 = 1
+const EXIT_CANCELLED: u8 = 2
+const EXIT_USAGE: u8 = 64
+
+const HELP: str = "stickflash-helper — minimal privileged helper for StickFlash
+
+USAGE:
+    stickflash-helper --list
+    stickflash-helper --version
+    stickflash-helper --elevated --device <id> --image <path> --status <path> [--cancel <path>]
+    stickflash-helper --elevated --windows-iso --device <id> --image <iso> --status <path> [--cancel <path>]
+    stickflash-helper --elevated --restore --device <id> --status <path> [--cancel <path>]
+
+The helper only accepts device IDs produced by StickFlash's strict removable-USB
+enumeration. Raw device paths and disk numbers are rejected. Status is written
+as a JSON snapshot to --status for the unprivileged UI to read; it includes live
+throughput, ETA, and phase progress measured from the actual transfer.
+
+EXIT CODES:
+    0  success
+    1  failure (details in the status file)
+    2  cancelled
+    64 usage error
+"
+
+struct FlashArgs {
+    elevated: bool = false
+    restore: bool = false
+    windows_iso: bool = false
+    device: Option<str> = .None
+    image: Option<str> = .None
+    status: Option<str> = .None
+    cancel: Option<str> = .None
+}
+
+enum Command {
+    Help
+    Version
+    List
+    Flash(FlashArgs)
+}
+
+fn parse_args(args: Vec<str>) -> std.Result<Command, stickflash.core.TextError> {
+    let flash: FlashArgs = FlashArgs {}
+    let saw_any: bool = false
+    let list: bool = false
+    let version: bool = false
+    let help: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let flag: str = args[i]
+        saw_any = true
+        i += 1
+        if flag == "-h" || flag == "--help" {
+            help = true
+        } else if flag == "-V" || flag == "--version" {
+            version = true
+        } else if flag == "--list" {
+            list = true
+        } else if flag == "--elevated" {
+            flash.elevated = true
+        } else if flag == "--restore" {
+            flash.restore = true
+        } else if flag == "--windows-iso" {
+            flash.windows_iso = true
+        } else if flag == "--device" {
+            if i >= args.len() {
+                return .Err(stickflash.core.text_error("--device requires a value"))
+            }
+            flash.device = .Some(args[i].clone())
+            i += 1
+        } else if flag == "--image" {
+            if i >= args.len() {
+                return .Err(stickflash.core.text_error("--image requires a path"))
+            }
+            flash.image = .Some(args[i].clone())
+            i += 1
+        } else if flag == "--status" {
+            if i >= args.len() {
+                return .Err(stickflash.core.text_error("--status requires a path"))
+            }
+            flash.status = .Some(args[i].clone())
+            i += 1
+        } else if flag == "--cancel" {
+            if i >= args.len() {
+                return .Err(stickflash.core.text_error("--cancel requires a path"))
+            }
+            flash.cancel = .Some(args[i].clone())
+            i += 1
+        } else {
+            return .Err(stickflash.core.text_error("unknown argument: ${flag}"))
+        }
+    }
+
+    if !saw_any || help {
+        return .Ok(.Help)
+    }
+    if version {
+        return .Ok(.Version)
+    }
+    if list {
+        return .Ok(.List)
+    }
+    if flash.restore && flash.windows_iso {
+        return .Err(stickflash.core.text_error("--restore and --windows-iso cannot be combined"))
+    }
+    if flash.restore && flash.image is .Some(_) {
+        return .Err(stickflash.core.text_error("--restore does not take --image"))
+    }
+    if flash.device is .None || flash.status is .None {
+        return .Err(stickflash.core.text_error("write mode requires --device and --status"))
+    }
+    if !flash.restore && flash.image is .None {
+        return .Err(stickflash.core.text_error("flashing an image requires --image"))
+    }
+    .Ok(.Flash(flash))
+}
+
+priv fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn is_measured_phase(state: stickflash.core.JobState) -> bool {
+    state is .Preparing || state is .Writing || state is .Verifying
+}
+
+struct Reporter {
+    path: str
+    started_ns: u64
+    total_bytes: u64
+    last_write_ns: u64
+    last_state: Option<stickflash.core.JobState> = .None
+    last_done: u64 = 0
+    phase_state: Option<stickflash.core.JobState> = .None
+    phase_started_ns: u64
+}
+
+fn Reporter.new(path: str) -> Reporter needs { std.sys.Clock } {
+    let now: u64 = now_ns()
+    Reporter {
+        path: path.clone()
+        started_ns: now
+        total_bytes: 0
+        last_write_ns: now - 1_000_000_000
+        last_state: .None
+        last_done: 0
+        phase_state: .None
+        phase_started_ns: now
+    }
+}
+
+fn Reporter.elapsed_ms(r: Reporter) -> u64 needs { std.sys.Clock } {
+    let now: u64 = now_ns()
+    if now >= r.started_ns {
+        (now - r.started_ns) / 1_000_000
+    } else {
+        0
+    }
+}
+
+fn Reporter.publish(mut r: Reporter, mut status: stickflash.core.JobStatus, force: bool) needs { std.sys.Clock, std.sys.Fs } {
+    let now: u64 = now_ns()
+    status.elapsed_ms = r.elapsed_ms()
+    status.updated_at_ms = stickflash.core.now_unix_ms()
+    if status.total_bytes > 0 {
+        r.total_bytes = status.total_bytes
+    } else if status.total_bytes == 0 && r.total_bytes > 0 {
+        status.total_bytes = r.total_bytes
+    }
+
+    if is_measured_phase(status.state) {
+        let same_phase: bool = match r.phase_state {
+            .Some(prev) => prev == status.state
+            .None => false
+        }
+        if !same_phase {
+            r.phase_state = .Some(status.state)
+            r.phase_started_ns = now
+        }
+        let phase_ns: u64 = if now >= r.phase_started_ns { now - r.phase_started_ns } else { 0 }
+        let phase_seconds: f64 = phase_ns.to_f64() / 1_000_000_000.0
+        if phase_seconds >= 0.02 && status.done_bytes > 0 {
+            let speed: f64 = status.done_bytes.to_f64() / phase_seconds
+            let clamped: f64 = std.num.clamp(speed, 0.0, 1.8446744073709552e19)
+            status.bytes_per_second = clamped.to_u64()
+            let remaining: u64 = status.total_bytes.saturating_sub(status.done_bytes)
+            if speed > 0.5 && remaining > 0 && status.total_bytes > 0 {
+                let eta: f64 = (remaining.to_f64() / speed) * 1000.0
+                status.eta_ms = std.num.clamp(eta, 0.0, 1.8446744073709552e19).to_u64()
+            } else {
+                status.eta_ms = 0
+            }
+        }
+    } else {
+        r.phase_state = .None
+        status.bytes_per_second = 0
+        status.eta_ms = 0
+    }
+
+    if !force {
+        let terminal: bool = status.state.is_terminal()
+        let changed_phase: bool = match r.last_state {
+            .Some(prev) => prev != status.state
+            .None => true
+        }
+        let time_due: bool = now >= r.last_write_ns && (now - r.last_write_ns) >= 80_000_000
+        let finished_chunk: bool = status.done_bytes == status.total_bytes && status.done_bytes != r.last_done
+        if !terminal && !changed_phase && !time_due && !finished_chunk {
+            return
+        }
+    }
+
+    r.last_state = .Some(status.state)
+    r.last_done = status.done_bytes
+    r.last_write_ns = now
+
+    let json: str = std.json.encode<stickflash.core.JobStatus>(status)
+    let tmp: str = status_tmp_path(r.path)
+    let write_tmp: bool = try {
+        let bytes: Vec<u8> = std.bytes.of_str(json)
+        std.sys.Fs.write(tmp, bytes)?
+        std.sys.Fs.rename(tmp, r.path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_tmp {
+        let bytes2: Vec<u8> = std.bytes.of_str(json)
+        let _ = try { std.sys.Fs.write(r.path, bytes2)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn Reporter.finish_error(mut r: Reporter, error: stickflash.core.FlashError) needs { std.sys.Clock, std.sys.Fs } {
+    let status: stickflash.core.JobStatus = stickflash.core.JobStatus.failed(error, r.elapsed_ms(), r.total_bytes)
+    r.publish(mut status, true)
+}
+priv fn status_tmp_path(path: str) -> str {
+    if path.ends_with(".json") {
+        let base: str = try { path.strip_suffix(".json")? } catch { std.NotFound { .. } => path.clone() }
+        "${base}.tmp"
+    } else {
+        "${path}.tmp"
+    }
+}
+
+priv fn temp_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.is_empty() { "/tmp" } else { v }
+        .None => "/tmp"
+    }
+}
+
+fn cancel_requested(path: Option<str>) -> bool needs { std.sys.Fs } {
+    match path {
+        .Some(p) => try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        .None => false
+    }
+}
+
+/// The elevated helper writes only into a private job folder created by the UI
+/// under the OS temp directory.
+fn validate_job_folder(status: str, cancel: Option<str>) -> std.Result<(), stickflash.core.TextError> needs { std.sys.Fs, std.sys.Env } {
+    let status_name: std.Result<str, std.NotFound> = try { .Ok(std.path.file_name(status)?) } catch { e => .Err(e) }
+    match status_name {
+        .Ok(name) => if name != "status.json" { return .Err(stickflash.core.text_error("--status must name a status.json file")) }
+        .Err(_) => return .Err(stickflash.core.text_error("--status must name a status.json file"))
+    }
+    let parent_result: std.Result<str, std.NotFound> = try { .Ok(std.path.parent(status)?) } catch { e => .Err(e) }
+    let parent: str = match parent_result {
+        .Ok(p) => p
+        .Err(_) => return .Err(stickflash.core.text_error("--status has no parent folder"))
+    }
+    if parent.is_empty() {
+        return .Err(stickflash.core.text_error("--status has no parent folder"))
+    }
+    let canonical_parent: str = match fs_resolve(parent) {
+        .Ok(p) => p
+        .Err(_) => return .Err(stickflash.core.text_error("--status folder is not accessible"))
+    }
+    let temp_canonical: str = match fs_resolve(temp_dir()) {
+        .Ok(p) => p
+        .Err(_) => return .Err(stickflash.core.text_error("temp folder is not accessible"))
+    }
+    if canonical_parent == temp_canonical || !canonical_parent.starts_with("${temp_canonical}/") {
+        return .Err(stickflash.core.text_error("--status must be inside a private job folder under the system temp directory"))
+    }
+    if cancel is .Some(cancel_path) {
+        let cancel_name: std.Result<str, std.NotFound> = try { .Ok(std.path.file_name(cancel_path)?) } catch { e => .Err(e) }
+        match cancel_name {
+            .Ok(name) => if name != "cancel" { return .Err(stickflash.core.text_error("--cancel must name a 'cancel' file in the job folder")) }
+            .Err(_) => return .Err(stickflash.core.text_error("--cancel must name a 'cancel' file in the job folder"))
+        }
+        let cancel_parent_result: std.Result<str, std.NotFound> = try { .Ok(std.path.parent(cancel_path)?) } catch { e => .Err(e) }
+        let cancel_parent: str = match cancel_parent_result {
+            .Ok(p) => p
+            .Err(_) => return .Err(stickflash.core.text_error("--cancel folder is not accessible"))
+        }
+        let resolved_cancel: str = match fs_resolve(cancel_parent) {
+            .Ok(p) => p
+            .Err(_) => return .Err(stickflash.core.text_error("--cancel folder is not accessible"))
+        }
+        if resolved_cancel != canonical_parent {
+            return .Err(stickflash.core.text_error("--cancel must be in the same job folder as --status"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn fs_resolve(path: str) -> std.Result<str, std.sys.IoError> needs { std.sys.Fs } {
+    let res: std.Result<str, std.sys.IoError> = try { .Ok(std.sys.Fs.resolve(path)?) } catch { e => .Err(e) }
+    res
+}
+
+enum Task {
+    RawImage
+    WindowsIso
+    RestoreDrive
+}
+
+struct Success {
+    bytes: u64
+    source_blake3: Option<str>
+    verified_blake3: Option<str>
+    message: str
+}
+
+priv fn task_uses_image(task: Task) -> bool {
+    !(task is .RestoreDrive)
+}
+
+fn run_flash(args: FlashArgs) -> u8 needs { std.sys.Host, stickflash.core.OsSys, std.os.Libc, std.Unsafe, std.mem.Arena } {
+    let status_path: str = match args.status {
+        .Some(p) => p
+        .None => return EXIT_USAGE
+    }
+    match validate_job_folder(status_path, args.cancel) {
+        .Ok(()) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("stickflash-helper: ${e.message}")
+            return EXIT_USAGE
+        }
+    }
+    let device: str = match args.device {
+        .Some(d) => d
+        .None => return EXIT_USAGE
+    }
+    let task: Task = if args.restore {
+        .RestoreDrive
+    } else if args.windows_iso {
+        .WindowsIso
+    } else {
+        .RawImage
+    }
+    let reporter: Reporter = Reporter.new(status_path)
+    if task_uses_image(task) {
+        match args.image {
+            .Some(image) => {
+                let len: u64 = try {
+                    let st: std.sys.Stat = std.sys.Fs.stat(image)?
+                    if st.kind is std.sys.FileKind.File { st.len } else { 0 }
+                } catch { std.sys.IoError { .. } => 0 }
+                reporter.total_bytes = len
+            }
+            .None => {}
+        }
+    }
+    let initial: stickflash.core.JobStatus = stickflash.core.JobStatus.starting(reporter.total_bytes)
+    reporter.publish(mut initial, true)
+
+    if !args.elevated {
+        reporter.finish_error(.AccessDenied { context: "starting the privileged helper without --elevated" })
+        return EXIT_ERROR
+    }
+    if !stickflash.core.is_process_elevated() {
+        reporter.finish_error(.AccessDenied { context: "opening a raw USB device" })
+        return EXIT_ERROR
+    }
+    if cancel_requested(args.cancel) {
+        reporter.finish_error(.Cancelled)
+        return EXIT_CANCELLED
+    }
+
+    let cancel_path: Option<str> = args.cancel
+    let result: std.Result<Success, stickflash.core.FlashError> = match task {
+        .RawImage => {
+            let image: str = match args.image {
+                .Some(p) => p
+                .None => ""
+            }
+            let outcome = stickflash.core.flash_device(device, image, { update => {
+                let state: stickflash.core.JobState = match update.phase {
+                    .Preparing => .Preparing
+                    .Writing => .Writing
+                    .Verifying => .Verifying
+                }
+                let st = stickflash.core.JobStatus {
+                    state
+                    done_bytes: update.done_bytes
+                    total_bytes: update.total_bytes
+                    elapsed_ms: 0
+                    message: .None
+                    error_code: .None
+                    error_offset: .None
+                    source_blake3: .None
+                    verified_blake3: .None
+                    bytes_per_second: 0
+                    eta_ms: 0
+                    updated_at_ms: 0
+                }
+                reporter.publish(mut st, false)
+            } }, { => cancel_requested(cancel_path) })
+            match outcome {
+                .Ok(o) => .Ok(Success {
+                    bytes: o.bytes_written
+                    source_blake3: .Some(stickflash.core.hex_encode(o.source_blake3))
+                    verified_blake3: .Some(stickflash.core.hex_encode(o.verified_blake3))
+                    message: "Every byte was written and read back identically."
+                })
+                .Err(e) => .Err(e)
+            }
+        }
+        .WindowsIso => {
+            let image: str = match args.image {
+                .Some(p) => p
+                .None => ""
+            }
+            let outcome = stickflash.core.write_windows_iso(device, image, { update => {
+                let state: stickflash.core.JobState = match update.phase {
+                    .Preparing => .Preparing
+                    .Writing => .Writing
+                    .Verifying => .Verifying
+                }
+                let st = stickflash.core.JobStatus {
+                    state
+                    done_bytes: update.done_bytes
+                    total_bytes: update.total_bytes
+                    elapsed_ms: 0
+                    message: .None
+                    error_code: .None
+                    error_offset: .None
+                    source_blake3: .None
+                    verified_blake3: .None
+                    bytes_per_second: 0
+                    eta_ms: 0
+                    updated_at_ms: 0
+                }
+                reporter.publish(mut st, false)
+            } }, { => cancel_requested(cancel_path) })
+            match outcome {
+                .Ok(o) => .Ok(Success {
+                    bytes: o.content_bytes + o.metadata_bytes
+                    source_blake3: .Some(stickflash.core.hex_encode(o.source_blake3))
+                    verified_blake3: .Some(stickflash.core.hex_encode(o.verified_blake3))
+                    message: "The Windows installer was written to FAT32 and every byte was read back identically."
+                })
+                .Err(e) => .Err(e)
+            }
+        }
+        .RestoreDrive => {
+            let outcome = stickflash.core.restore_device(device, { update => {
+                let state: stickflash.core.JobState = match update.phase {
+                    .Preparing => .Preparing
+                    .Writing => .Writing
+                    .Verifying => .Verifying
+                }
+                let st = stickflash.core.JobStatus {
+                    state
+                    done_bytes: update.done_bytes
+                    total_bytes: update.total_bytes
+                    elapsed_ms: 0
+                    message: .None
+                    error_code: .None
+                    error_offset: .None
+                    source_blake3: .None
+                    verified_blake3: .None
+                    bytes_per_second: 0
+                    eta_ms: 0
+                    updated_at_ms: 0
+                }
+                reporter.publish(mut st, false)
+            } }, { => cancel_requested(cancel_path) })
+            match outcome {
+                .Ok(o) => .Ok(Success {
+                    bytes: o.metadata_bytes_written
+                    source_blake3: .None
+                    verified_blake3: .None
+                    message: "The drive was rebuilt with a clean MBR + FAT32 filesystem. Every metadata byte was read back identically."
+                })
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+
+    match result {
+        .Ok(outcome) => {
+            let status: stickflash.core.JobStatus = stickflash.core.JobStatus {
+                state: .Success
+                done_bytes: outcome.bytes
+                total_bytes: outcome.bytes
+                elapsed_ms: 0
+                message: .Some(outcome.message)
+                error_code: .None
+                error_offset: .None
+                source_blake3: outcome.source_blake3
+                verified_blake3: outcome.verified_blake3
+                bytes_per_second: 0
+                eta_ms: 0
+                updated_at_ms: 0
+            }
+            reporter.publish(mut status, true)
+            EXIT_OK
+        }
+        .Err(error) => {
+            reporter.finish_error(error)
+            std.sys.Stdio.eprintln("stickflash-helper: ${std.text.show(error)}")
+            if error is .Cancelled {
+                EXIT_CANCELLED
+            } else {
+                EXIT_ERROR
+            }
+        }
+    }
+}
+
+fn run_list() -> u8 needs { std.sys.Host } {
+    match stickflash.core.list_removable_devices() {
+        .Ok(devices) => {
+            let json: str = std.json.encode<Vec<stickflash.core.RemovableDevice>>(devices)
+            let write_result: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Stdio.write_out("${json}\n")?) } catch { e => .Err(e) }
+            match write_result {
+                .Ok(_) => EXIT_OK
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("stickflash-helper: could not write device list")
+                    EXIT_ERROR
+                }
+            }
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln("stickflash-helper: ${std.text.show(error)}")
+            EXIT_ERROR
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    let command: Command = match parse_args(args) {
+        .Ok(c) => c
+        .Err(error) => {
+            std.sys.Stdio.eprintln("stickflash-helper: ${error.message}\n\n${HELP}")
+            return EXIT_USAGE
+        }
+    }
+    match command {
+        .Help => {
+            std.sys.Stdio.write_out(HELP) catch { std.sys.IoError { .. } => return EXIT_ERROR }
+            EXIT_OK
+        }
+        .Version => {
+            std.sys.Stdio.write_out("stickflash-helper ${VERSION}\n") catch { std.sys.IoError { .. } => return EXIT_ERROR }
+            EXIT_OK
+        }
+        .List => run_list()
+        .Flash(flash) => provide { std.mem.Arena, std.Unsafe, std.os.Libc, stickflash.core.OsSys } { run_flash(flash) }
+    }
+}
+
+test "parses list and help" {
+    assert parse_args([]) is .Ok
+    let empty: Command = parse_args([])?
+    assert empty is .Help
+    let list: Command = parse_args(["--list"])?
+    assert list is .List
+    let help: Command = parse_args(["--help"])?
+    assert help is .Help
+}
+
+test "parses flash arguments" {
+    let args: Vec<str> = ["--elevated", "--device", "win:4:ABC:1000", "--image", "C:\\images\\test.img", "--status", "C:\\temp\\status.json", "--cancel", "C:\\temp\\cancel"]
+    let parsed: Command = parse_args(args)?
+    match parsed {
+        .Flash(flash) => {
+            assert flash.elevated
+            assert flash.device is .Some("win:4:ABC:1000")
+            assert flash.image is .Some("C:\\images\\test.img")
+            assert flash.status is .Some("C:\\temp\\status.json")
+            assert flash.cancel is .Some("C:\\temp\\cancel")
+        }
+        _ => assert false
+    }
+}
+
+test "parses restore and windows iso modes" {
+    let restore: Command = parse_args(["--elevated", "--restore", "--device", "linux:sdb:ABC:1000", "--status", "/tmp/status.json"])?
+    match restore {
+        .Flash(f) => {
+            assert f.restore && f.elevated && !f.windows_iso
+            assert f.image is .None
+        }
+        _ => assert false
+    }
+    let iso: Command = parse_args(["--elevated", "--windows-iso", "--device", "macos:disk4:ABC:1000", "--image", "/tmp/Win11.iso", "--status", "/tmp/status.json"])?
+    match iso {
+        .Flash(f) => {
+            assert f.windows_iso && !f.restore
+            assert f.image is .Some("/tmp/Win11.iso")
+        }
+        _ => assert false
+    }
+    assert !parse_args(["--elevated", "--restore", "--windows-iso", "--device", "x", "--status", "y"]).is_ok()
+    assert !parse_args(["--elevated", "--restore", "--image", "y", "--device", "x", "--status", "z"]).is_ok()
+    assert !parse_args(["--elevated", "--windows-iso", "--device", "x", "--status", "z"]).is_ok()
+    assert !parse_args(["--elevated", "--device", "x", "--status", "z"]).is_ok()
+}
+
+test "only writes status inside a temp job folder" {
+    provide { std.sys.Host } {
+        let job = std.r#test.TempDir.with_prefix("sf_helper_job")?
+        defer std.r#test.TempDir.close_quiet(move job)
+        let other = std.r#test.TempDir.with_prefix("sf_helper_other")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let jp: str = std.r#test.TempDir.path(job)
+        let op: str = std.r#test.TempDir.path(other)
+        let status: str = "${jp}/status.json"
+        let cancel: str = "${jp}/cancel"
+        assert validate_job_folder(status, .Some(cancel.clone())) is .Ok
+        assert !validate_job_folder(status, .Some("${op}/cancel")).is_ok()
+        assert !validate_job_folder("${jp}/important.json", .Some(cancel.clone())).is_ok()
+        assert !validate_job_folder("status.json", .None).is_ok()
+        assert !validate_job_folder("/etc/hosts", .None).is_ok()
+    }
+}
+
+test "rejects unknown or incomplete arguments" {
+    assert !parse_args(["--bogus"]).is_ok()
+    assert !parse_args(["--elevated"]).is_ok()
+    assert !parse_args(["--device"]).is_ok()
+    assert !parse_args(["--device", "x", "--image", "y", "--status"]).is_ok()
+}

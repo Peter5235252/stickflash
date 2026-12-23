@@ -1,0 +1,6 @@
+Package {
+    name: "stickflash.core"
+    ffi: .Some { value: Ffi {
+        symbols: ["umount2", "geteuid", "aligned_alloc", "free", "close", "pread", "pwrite", "ioctl", "fsync"]
+    } }
+}

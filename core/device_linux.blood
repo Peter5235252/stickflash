@@ -1,0 +1,494 @@
+/// Linux removable-USB enumeration and raw-device sessions (sysfs + /proc).
+namespace stickflash.core
+
+const CRITICAL_MOUNT_PREFIXES: [str; 12] = ["/boot", "/usr", "/var", "/home", "/nix", "/snap", "/opt", "/srv", "/etc", "/lib", "/bin", "/sbin"]
+
+pub struct LinuxPlatformDevice {
+    pub disk_name: str
+    pub size_bytes: u64
+    pub serial_key: str
+}
+
+priv struct SysDisk {
+    device: RemovableDevice
+    disk_name: str
+    partitions: Vec<str>
+    size_bytes: u64
+    serial_key: str
+}
+
+priv fn read_trimmed(path: str) -> str needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    text.trim()
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn collapse_spaces(text: str) -> str {
+    std.text.join(text.split_whitespace(), " ")
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn serial_key(serial: str, wwid: str, disk_name: str) -> str {
+    let s_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(serial.len)
+    let sb: [u8] = serial
+    for i in 0..sb.len() {
+        if is_ascii_alnum(sb[i]) {
+            s_buf.push_byte(std.text.ascii_upper(sb[i]))
+        }
+    }
+    let w_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wwid.len)
+    let wb: [u8] = wwid
+    for i in 0..wb.len() {
+        if is_ascii_alnum(wb[i]) {
+            w_buf.push_byte(std.text.ascii_upper(wb[i]))
+        }
+    }
+    let serial_clean: str = try { s_buf.to_str()? } catch { std.Malformed { .. } => "" }
+    let wwid_clean: str = try { w_buf.to_str()? } catch { std.Malformed { .. } => "" }
+    let all_zero: bool = serial_clean.len() > 0
+    let sa: [u8] = serial_clean
+    if all_zero {
+        for i in 0..sa.len() {
+            if sa[i] != '0' {
+                all_zero = false
+                break
+            }
+        }
+    }
+    if serial_clean.len() > 0 && !all_zero {
+        if serial_clean.len() > 32 { serial_clean[0..32].clone() } else { serial_clean }
+    } else if wwid_clean.len() > 0 {
+        if wwid_clean.len() > 32 { wwid_clean[0..32].clone() } else { wwid_clean }
+    } else {
+        "DISK${std.text.ascii_upper_str(disk_name)}"
+    }
+}
+
+priv fn fingerprint(key: str) -> str {
+    if key.starts_with("DISK") {
+        key.clone()
+    } else if key.len() > 6 {
+        "…${key[key.len() - 6..]}"
+    } else {
+        key.clone()
+    }
+}
+
+priv fn is_usb_disk(disk_name: str) -> bool needs { std.sys.Fs } {
+    let link: str = "/sys/block/${disk_name}"
+    let canonical: str = try { std.sys.Fs.resolve(link)? } catch { std.sys.IoError { .. } => return false }
+    let parts: Vec<str> = canonical.split("/")
+    for part in parts {
+        if part.starts_with("usb") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_removable(disk_name: str) -> bool needs { std.sys.Fs } {
+    read_trimmed("/sys/block/${disk_name}/removable") == "1"
+}
+
+priv fn read_disk_size(disk_name: str) -> Option<u64> needs { std.sys.Fs } {
+    let raw: str = read_trimmed("/sys/block/${disk_name}/size")
+    let sectors: u64 = match parse_u64_opt(raw) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if sectors > 0 {
+        .Some(sectors.saturating_mul(512))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_u64_opt(text: str) -> Option<u64> {
+    let value: u64 = 0
+    let bytes: [u8] = text
+    if bytes.len() == 0 {
+        return .None
+    }
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let v: u64 = value.checked_mul(10) ?? return .None
+        value = v.checked_add((c - '0').to_u64()) ?? return .None
+    }
+    .Some(value)
+}
+
+priv fn list_partitions(disk_name: str) -> Vec<str> needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/sys/block/${disk_name}")? } catch { std.sys.IoError { .. } => return parts }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name == disk_name || !name.starts_with(disk_name) {
+            continue
+        }
+        if fs_exists("/sys/class/block/${name}/partition") {
+            parts.push(name)
+        }
+    }
+    parts.sort_by { a, b =>
+        let sa: u64 = suffix_num(a, disk_name)
+        let sb: u64 = suffix_num(b, disk_name)
+        sa.cmp(sb)
+    }
+    parts
+}
+
+priv fn suffix_num(name: str, disk_name: str) -> u64 {
+    if name.len() <= disk_name.len() {
+        return 0
+    }
+    let suffix: str = name[disk_name.len()..]
+    match parse_u64_opt(suffix) {
+        .Some(v) => v
+        .None => 0
+    }
+}
+
+priv fn device_number(partition: str) -> Option<str> needs { std.sys.Fs } {
+    let dev: str = read_trimmed("/sys/class/block/${partition}/dev")
+    if dev.is_empty() { .None } else { .Some(dev) }
+}
+
+priv fn unescape_mountinfo(text: str) -> str {
+    let bytes: [u8] = text
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '\\' && i + 3 < bytes.len() {
+            let o1: u8 = bytes[i + 1]
+            let o2: u8 = bytes[i + 2]
+            let o3: u8 = bytes[i + 3]
+            if o1 >= '0' && o1 <= '7' && o2 >= '0' && o2 <= '7' && o3 >= '0' && o3 <= '7' {
+                let d1: u8 = o1 - '0'
+                let d2: u8 = o2 - '0'
+                let d3: u8 = o3 - '0'
+                let value: u8 = d1 * 64 + d2 * 8 + d3
+                buf.push_byte(value)
+                i += 4
+                continue
+            }
+        }
+        buf.push_byte(bytes[i])
+        i += 1
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => text.clone() }
+}
+
+priv struct MountPair {
+    number: str
+    mount: str
+}
+
+priv fn current_mounts() -> Vec<MountPair> needs { std.sys.Fs } {
+    let mounts: Vec<MountPair> = []
+    let text: str = try { std.sys.Fs.read_text("/proc/self/mountinfo")? } catch { std.sys.IoError { .. } => return mounts, std.Malformed { .. } => return mounts }
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let sep: std.text.Pair = try { line.split_once(" - ")? } catch { std.NotFound { .. } => continue }
+        let left: str = sep.before
+        let fields: Vec<str> = left.split_whitespace()
+        if fields.len() < 5 {
+            continue
+        }
+        mounts.push(MountPair { number: fields[2].clone(), mount: unescape_mountinfo(fields[4]) })
+    }
+    mounts
+}
+
+priv fn current_swaps() -> Vec<str> needs { std.sys.Fs } {
+    let swaps: Vec<str> = []
+    let text: str = try { std.sys.Fs.read_text("/proc/swaps")? } catch { std.sys.IoError { .. } => return swaps, std.Malformed { .. } => return swaps }
+    let lines: Vec<str> = text.lines()
+    for i in 1..lines.len() {
+        let fields: Vec<str> = lines[i].split_whitespace()
+        if fields.len() > 0 {
+            swaps.push(fields[0].clone())
+        }
+    }
+    swaps
+}
+
+priv fn is_critical_mount(mount: str) -> bool {
+    if mount == "/" {
+        return true
+    }
+    for i in 0..CRITICAL_MOUNT_PREFIXES.len() {
+        let prefix: str = CRITICAL_MOUNT_PREFIXES[i]
+        if mount == prefix {
+            return true
+        }
+        if mount.starts_with("${prefix}/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn partition_mounts(partitions: Vec<str>, mounts: Vec<MountPair>) -> Vec<str> needs { std.sys.Fs } {
+    let numbers: Vec<str> = []
+    for part in partitions {
+        match device_number(part) {
+            .Some(n) => numbers.push(n)
+            .None => {}
+        }
+    }
+    let result: Vec<str> = []
+    for i in 0..mounts.len() {
+        let num: str = mounts[i].number
+        let matched: bool = false
+        for j in 0..numbers.len() {
+            if numbers[j] == num {
+                matched = true
+                break
+            }
+        }
+        if matched {
+            result.push(mounts[i].mount.clone())
+        }
+    }
+    result.sort()
+    dedup_strings(result)
+}
+
+priv fn dedup_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if i == 0 || items[i] != items[i - 1] {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn active_swap_partitions(partitions: Vec<str>, swaps: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..partitions.len() {
+        let want: str = "/dev/${partitions[i]}"
+        for j in 0..swaps.len() {
+            if swaps[j] == want {
+                out.push(partitions[i].clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv struct DiskDescription {
+    name: str
+    key: str
+    partitions: Vec<str>
+}
+
+priv fn describe_disk(disk_name: str) -> DiskDescription needs { std.sys.Fs } {
+    let base: str = "/sys/block/${disk_name}/device"
+    let vendor_raw: str = read_trimmed("${base}/vendor")
+    let model_raw: str = read_trimmed("${base}/model")
+    let serial: str = read_trimmed("${base}/serial")
+    let wwid: str = read_trimmed("${base}/wwid")
+    let vendor: str = collapse_spaces(vendor_raw)
+    let model: str = collapse_spaces(model_raw)
+    let name: str = if vendor.is_empty() && model.is_empty() {
+        "USB Flash Drive"
+    } else if model.is_empty() {
+        vendor.clone()
+    } else if vendor.is_empty() {
+        model.clone()
+    } else if model.starts_with(std.text.ascii_lower_str(vendor)) {
+        model.clone()
+    } else {
+        "${vendor} ${model}"
+    }
+    let key: str = serial_key(serial, wwid, disk_name)
+    let partitions: Vec<str> = list_partitions(disk_name)
+    DiskDescription { name, key, partitions }
+}
+
+priv fn disk_from_sysfs(disk_name: str) -> Option<SysDisk> needs { std.sys.Fs } {
+    let suffix: str = try { disk_name.strip_prefix("sd")? } catch { std.NotFound { .. } => return .None }
+    if suffix.len() == 0 || suffix.len() > 4 {
+        return .None
+    }
+    let sbytes: [u8] = suffix
+    for i in 0..sbytes.len() {
+        if sbytes[i] < 'a' || sbytes[i] > 'z' {
+            return .None
+        }
+    }
+    if !read_removable(disk_name) || !is_usb_disk(disk_name) {
+        return .None
+    }
+    let size_bytes: u64 = match read_disk_size(disk_name) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let desc: DiskDescription = describe_disk(disk_name)
+    let device: RemovableDevice = RemovableDevice {
+        id: "linux:${disk_name}:${desc.key}:${size_bytes}"
+        name: desc.name
+        size_bytes
+        bus: "USB"
+        mounts: []
+        fingerprint: fingerprint(desc.key)
+    }
+    .Some(SysDisk { device, disk_name: disk_name.clone(), partitions: desc.partitions, size_bytes, serial_key: desc.key })
+}
+
+/// Enumerates strictly removable USB disks from sysfs.
+pub fn linux_enumerate() -> std.Result<Vec<(RemovableDevice, LinuxPlatformDevice)>, FlashError> needs { std.sys.Fs } {
+    let mounts: Vec<MountPair> = current_mounts()
+    let swaps: Vec<str> = current_swaps()
+    let disks: Vec<(RemovableDevice, LinuxPlatformDevice)> = []
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list("/sys/block")?
+    } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound {
+                return .Ok(disks)
+            }
+            return .Err(FlashError.io("reading /sys/block", e))
+        }
+    }
+    for entry in entries {
+        let disk_name: str = entry.name.clone()
+        let disk_opt: Option<SysDisk> = disk_from_sysfs(disk_name)
+        if disk_opt is .None {
+            continue
+        }
+        let disk: SysDisk = match disk_opt {
+            .Some(d) => d
+            .None => continue
+        }
+        let disk_mounts: Vec<str> = partition_mounts(disk.partitions, mounts)
+        let critical: bool = false
+        for m in disk_mounts {
+            if is_critical_mount(m) {
+                critical = true
+                break
+            }
+        }
+        if critical || active_swap_partitions(disk.partitions, swaps).len() > 0 {
+            continue
+        }
+        let device: RemovableDevice = RemovableDevice {
+            id: disk.device.id
+            name: disk.device.name
+            size_bytes: disk.device.size_bytes
+            bus: disk.device.bus
+            mounts: disk_mounts
+            fingerprint: disk.device.fingerprint
+        }
+        let platform: LinuxPlatformDevice = LinuxPlatformDevice {
+            disk_name: disk.disk_name
+            size_bytes: disk.size_bytes
+            serial_key: disk.serial_key
+        }
+        disks.push((device, platform))
+    }
+    .Ok(disks)
+}
+
+priv fn unmount_mount_point(mount: str) -> std.Result<(), FlashError> needs { OsSys, std.mem.Arena } {
+    let c_result: std.Result<std.ffi.CStr, std.Malformed> = try {
+        .Ok(std.ffi.CStr.from_str(mount)?)
+    } catch {
+        e => .Err(e)
+    }
+    let cpath: std.ffi.CStr = match c_result {
+        .Ok(c) => c
+        .Err(std.Malformed { .. }) => return .Err(.UnmountFailed { detail: "mount point contains a NUL byte: ${mount}" })
+    }
+    let result: std.Result<i32, std.os.Errno> = try {
+        .Ok(OsSys.umount2(cpath, 0)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Ok(_) => .Ok(())
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EINVAL || code == std.os.ENOENT {
+                .Ok(())
+            } else {
+                .Err(errno_flash("unmounting ${mount} (close programs using it and try again)", code))
+            }
+        }
+    }
+}
+
+/// Re-validates the disk, unmounts every non-critical mount, and opens the raw block device.
+pub fn linux_open_for_write(raw: LinuxPlatformDevice) -> std.Result<RawDisk, FlashError> needs { std.sys.Fs, std.os.Libc, OsSys, std.mem.Arena } {
+    let disk_opt: Option<SysDisk> = disk_from_sysfs(raw.disk_name)
+    if disk_opt is .None {
+        return .Err(.DeviceNotFound)
+    }
+    let disk: SysDisk = match disk_opt {
+        .Some(d) => d
+        .None => return .Err(.DeviceNotFound)
+    }
+    if disk.size_bytes != raw.size_bytes || disk.serial_key != raw.serial_key {
+        return .Err(.DeviceNotFound)
+    }
+
+    let mounts: Vec<MountPair> = current_mounts()
+    let swaps: Vec<str> = current_swaps()
+    let disk_mounts: Vec<str> = partition_mounts(disk.partitions, mounts)
+    let critical: bool = false
+    for m in disk_mounts {
+        if is_critical_mount(m) {
+            critical = true
+            break
+        }
+    }
+    if critical {
+        return .Err(.IneligibleDevice)
+    }
+    if active_swap_partitions(disk.partitions, swaps).len() > 0 {
+        return .Err(.IneligibleDevice)
+    }
+
+    for m in disk_mounts {
+        unmount_mount_point(m)?
+    }
+    let mounts_after: Vec<MountPair> = current_mounts()
+    if partition_mounts(disk.partitions, mounts_after).len() > 0 {
+        return .Err(.UnmountFailed { detail: "The drive remounted while StickFlash was preparing it. Close programs using it and try again." })
+    }
+
+    let disk_path: str = "/dev/${raw.disk_name}"
+    let flags: i32 = std.os.O_RDWR | std.os.O_EXCL
+    let opened: std.Result<i32, std.os.Errno> = open_raw_device(disk_path, flags)
+    let write_fd: i32 = match opened {
+        .Ok(fd) => fd
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EBUSY {
+                return .Err(.UnmountFailed { detail: "The raw device ${disk_path} is still busy after unmounting. Close programs using it and try again." })
+            }
+            return .Err(errno_flash("opening ${disk_path} for raw writing", code))
+        }
+    }
+    .Ok(RawDisk {
+        kind: KIND_LINUX
+        fd_raw: -1
+        corrupt_at: 0
+        disk_path
+        write_fd
+        read_fd: -1
+    })
+}
+
+pub fn linux_is_process_elevated() -> bool needs { OsSys } {
+    OsSys.geteuid() == 0
+}

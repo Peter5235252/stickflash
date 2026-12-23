@@ -8,58 +8,47 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   test:
-    name: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+    name: Linux (Blood)
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux GUI build dependencies
-        if: runner.os == 'Linux'
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            pkg-config \
+            curl clang pkg-config \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libx11-dev libxcb1-dev libxcb-xkb-dev \
-            libfontconfig1-dev libfreetype6-dev \
-            libasound2-dev libssl-dev
+            libxcb-randr0-dev libfontconfig1-dev libfreetype6-dev \
+            libharfbuzz-dev libasound2-dev
 
-      - name: Install Rust stable
-        shell: bash
+      - name: Install Blood
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup component add rustfmt clippy
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check
+        run: BLOOD_CC="$GITHUB_WORKSPACE/tools/clang-wrap" blood check
 
       - name: Test
-        run: cargo test --workspace
+        run: BLOOD_CC="$GITHUB_WORKSPACE/tools/clang-wrap" blood test
 
-      - name: Release build
-        run: cargo build --release --workspace
+      - name: Build helper and UI
+        run: |
+          mkdir -p bin
+          BLOOD_CC="$GITHUB_WORKSPACE/tools/clang-wrap" blood build stickflash.helper.main -o bin/stickflash-helper
+          BLOOD_CC="$GITHUB_WORKSPACE/tools/clang-wrap" blood build stickflash.app.main -o bin/stickflash
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
-          name: stickflash-${{ matrix.os }}
+          name: stickflash-linux-x86_64
           if-no-files-found: error
           path: |
-            target/release/stickflash
-            target/release/stickflash.exe
-            target/release/stickflash-helper
-            target/release/stickflash-helper.exe
+            bin/stickflash
+            bin/stickflash-helper

@@ -1,5 +1,5 @@
-/target
-/dist
+/.blood/
+/bin/
 *.pdb
 *.msi
 *.exe
